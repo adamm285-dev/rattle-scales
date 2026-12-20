@@ -39,7 +39,6 @@ Rattle's standard library currently cannot spawn OS processes (`os::linux` lacks
 - [Technical Write-Up (Standalone Web Edition)](https://adamm285-dev.github.io/rattle-scales/) / [Markdown (`docs/ARTICLE.md`)](docs/ARTICLE.md)
 - [Blueprint](docs/BLUEPRINT.md)
 - [Architecture](docs/ARCHITECTURE.md)
-- [Roadmap](docs/ROADMAP.md)
 - [Ecosystem Recon](docs/ECOSYSTEM_RECON.md)
 - [Break Log (Review Receipts)](docs/BREAK_LOG.md)
 - [Multi-Crate Showcase (`examples/scales_showcase/`)](examples/scales_showcase/)
