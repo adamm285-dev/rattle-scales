@@ -26,15 +26,17 @@ jobs:
       - name: Install build and test tools
         run: python -m pip install --upgrade pip build twine pytest
 
-      - name: Run offline tests and security gates
-        run: |
-          pytest -q
-          python -m runner.cli verify-gates
-
       - name: Build wheel and source distribution
         run: |
           python -m build
           twine check --strict dist/*
+
+      - name: Run offline tests and security gates against built wheel
+        run: |
+          python -m pip install --no-deps dist/*.whl
+          python -m pytest -q
+          scales verify-gates
+          rattle-scales verify-gates
 
       - name: Publish to PyPI via Trusted Publishing (OIDC)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
