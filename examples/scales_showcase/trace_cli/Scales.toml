@@ -1,0 +1,20 @@
+[package]
+name = "trace_cli"
+version = "0.1.0"
+kind = "bin"
+root = "src/main.rt"
+target = "x86_64-linux"
+
+[verification]
+proved = true
+require_e2e_proof = true
+allowed_axioms = []
+allow_unproved = []
+purge_stale_cache = true
+
+[audit]
+profile = "defi"
+
+[dependencies]
+bridge_codec = { path = "../bridge_codec" }
+vault_ledger = { path = "../vault_ledger" }

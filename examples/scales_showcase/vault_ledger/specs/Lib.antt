@@ -1,0 +1,13 @@
+-- Formal AnTT Specifications for vault_ledger (U128 mul_div + ERC-4626 conservation)
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌, ◌≡◌
+from Rattle.vault_ledger.types use U128, VaultState
+
+abbrev pub u128_val : U128 → ℕ
+u128_val x = x.hi * 2 ^ 64 + x.lo
+
+abbrev pub mul_div_pre : ℕ → ℕ → ℕ → U128 → Type 0
+mul_div_pre a b c prod =
+    (0 < c)
+    × (prod.hi * 2 ^ 64 + prod.lo ≡ a * b)
+    × (prod.lo < 2 ^ 64)
+    × (a * b < (18446744073709551615 + 1) * c)

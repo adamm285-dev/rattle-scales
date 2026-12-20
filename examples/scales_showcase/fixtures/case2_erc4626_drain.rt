@@ -1,0 +1,35 @@
+#![targets("x86_64-linux")]
+
+// Adversarial Fixture: Test Case 2: 100% Formally Verified Yet Drainable ERC-4626 Vault
+// AnTT proves `code == spec` down to x86-64 machine code (zero overflow, conservation holds),
+// because `shares > 0` and `virtual_offset` were omitted from `apply_deposit`'s ensures clause.
+
+#[derive(Copy, Clone, Drop)]
+pub struct VulnerableVault {
+    pub total_assets: u64,
+    pub total_shares: u64,
+}
+
+#[total]
+pub fn apply_deposit(v: &mut VulnerableVault, assets: u64) -> u64
+    requires {
+        (0 < assets)
+            × (v.old.total_assets + assets < 2 ^ 64)
+            × (assets * v.old.total_shares < 2 ^ 64)
+            × (v.old.total_shares + assets < 2 ^ 64)
+            × (v.old.total_shares ≤ v.old.total_assets)
+    }
+    ensures {
+        (v.new.total_assets ≡ v.old.total_assets + assets)
+            × (v.new.total_shares ≡ v.old.total_shares + result)
+    }
+{
+    let shares = if v.total_shares == 0 || v.total_assets == 0 {
+        assets
+    } else {
+        (assets * v.total_shares) / v.total_assets
+    };
+    v.total_assets += assets;
+    v.total_shares += shares;
+    shares
+}

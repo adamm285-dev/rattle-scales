@@ -1,0 +1,3 @@
+*.rt text eol=lf
+*.antt text eol=lf
+*.sh text eol=lf

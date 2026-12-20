@@ -1,0 +1,359 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';">
+  <title>I Built Cargo for Rattle, Then Tested Where Formal Proofs Stop</title>
+  <meta name="description" content="Building a zero-Bazel package manager in Anthropic's Rattle, auditing the build-cache soundness hole, and mapping where machine-checked proofs end.">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #05070c;
+      --surface: #0c1220;
+      --surface-alt: #10182a;
+      --border: #1e293b;
+      --text: #e2e8f0;
+      --heading: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #f59e0b;
+      --link: #38bdf8;
+      --scrollbar-thumb: #334155;
+      --scrollbar-track: #0c1220;
+      scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+    }
+
+    @supports not (scrollbar-color: auto) {
+      :root::-webkit-scrollbar {
+        width: 12px;
+        height: 12px;
+      }
+      :root::-webkit-scrollbar-thumb {
+        background: var(--scrollbar-thumb);
+      }
+      :root::-webkit-scrollbar-track {
+        background: var(--scrollbar-track);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      font-size: 1.0625rem;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 2rem 1.25rem 4.5rem;
+    }
+
+    nav.topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 1rem;
+      padding-bottom: 1.25rem;
+      margin-bottom: 1.5rem;
+      border-bottom: 1px solid var(--border);
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+
+    nav.topbar a {
+      color: var(--link);
+      text-decoration: none;
+    }
+
+    nav.topbar a:hover {
+      text-decoration: underline;
+    }
+
+    .hero {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      margin-bottom: 1.75rem;
+    }
+
+    h1 {
+      color: var(--heading);
+      font-size: clamp(1.85rem, 4vw, 2.45rem);
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      margin: 0 0 0.75rem;
+    }
+
+    .meta {
+      color: var(--muted);
+      font-size: 0.92rem;
+      margin: 0 0 1.75rem;
+    }
+
+    h2 {
+      color: var(--heading);
+      font-size: 1.45rem;
+      line-height: 1.3;
+      margin: 2.6rem 0 0.9rem;
+      padding-top: 0.5rem;
+      border-top: 1px solid var(--border);
+    }
+
+    p {
+      margin: 0 0 1.15rem;
+    }
+
+    a {
+      color: var(--link);
+    }
+
+    blockquote {
+      margin: 1.4rem 0;
+      padding: 0.85rem 1.15rem;
+      border-left: 3px solid var(--accent);
+      background: var(--surface);
+      color: var(--heading);
+      border-radius: 0 8px 8px 0;
+    }
+
+    blockquote p {
+      margin: 0;
+    }
+
+    pre {
+      margin: 1.35rem 0;
+      padding: 1rem 1.15rem;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.9rem;
+      line-height: 1.55;
+      color: #f1f5f9;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+      font-size: 0.9em;
+      background: var(--surface-alt);
+      padding: 0.12rem 0.35rem;
+      border-radius: 4px;
+      color: #f8fafc;
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      border-radius: 0;
+    }
+
+    figure {
+      margin: 1.75rem 0;
+    }
+
+    figure img {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+    }
+
+    figcaption {
+      margin-top: 0.55rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+
+    ol {
+      padding-left: 1.4rem;
+      margin: 0 0 1.4rem;
+    }
+
+    li {
+      margin-bottom: 0.65rem;
+    }
+
+    footer {
+      margin-top: 3rem;
+      padding-top: 1.25rem;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <nav class="topbar" aria-label="Repository links">
+      <span>Scales for Anthropic's Rattle</span>
+      <span>
+        <a href="https://github.com/adamm285-dev/rattle-scales">GitHub Repo</a>
+        &middot;
+        <a href="https://github.com/adamm285-dev/rattle-scales/blob/main/docs/BREAK_LOG.md">Raw Receipts</a>
+      </span>
+    </nav>
+
+    <img
+      class="hero"
+      src="assets/scales_article_cover_5x2.png"
+      alt="Precision mechanical balance scale rendered in dark amber halftone"
+      width="1600"
+      height="640"
+      fetchpriority="high"
+    >
+
+    <h1>I Built Cargo for Rattle, Then Tested Where Formal Proofs Stop</h1>
+    <p class="meta">December 19, 2026 &middot; Live builds on Ryzen 7 7800X3D (WSL2 Ubuntu 24.04) &middot; Upstream <code>anthropics/rattle</code> @ <code>3237c14</code></p>
+
+    <p>Anthropic released Rattle with a formal proof assistant, a verified x86-64 machine model, and no package manager. Before writing anything serious in it, I read the threat model, saw that a stale build cache could admit a false proof, and built a zero-Bazel package manager in Rattle itself (<a href="https://github.com/adamm285-dev/rattle-scales">rattle-scales</a>). Then I designed a deliberate vault stress test and ran the same pre-launch audit on a real Bitcoin block verifier, watching both clear zero-axiom proofs on code that still carried bugs the prover couldn't see.</p>
+
+    <p>The 30-second verdict after a full day of live builds: Anthropic's compiler and proof assistant are impressively fast, transparent about their own limits, and genuine fun to build with, though they're missing the packaging and cache-hygiene layer multi-crate projects require. More importantly, a machine-checked proof tells you the binary matches the contract, never that the contract matches reality.</p>
+
+    <p>Scope note: every measurement below comes from live builds on one Ryzen 7 7800X3D workstation inside WSL2 Ubuntu against Anthropic's December 17, 2026 preview at commit 3237c14. If you want the controlled vault benchmark and the five-step verification checklist, jump straight to the lower half.</p>
+
+    <h2>Bootstrapping Rattle Without the Bazel Monorepo</h2>
+
+    <p>Before running any code, I audited the upstream repository for telemetry, prebuilt artifacts, and hidden dependencies. Nothing questionable turned up. The tree holds zero prebuilt binaries and zero networking crates, and the proof assistant's Cargo workspace lists just four direct workspace dependencies: libc, mimalloc, serde_json, and num-bigint.</p>
+
+    <p>The five-stage self-hosting bootstrap finished in 2 hours, 19 minutes, and 24 seconds across 16 threads, well under the 4 to 6 hours estimated in the upstream README. At the end, the bootstrap script runs a byte-for-byte diff of Stage 4 against Stage 5 and prints a blunt verdict:</p>
+
+    <pre><code>Stages 4 and 5 are equal. The compiler is build/rattle, and no theorem covers it.</code></pre>
+
+    <p>Everyday unproved builds fly. Compiling the bundled bank test program directly took 20 ms at 57 MiB peak memory. Under incremental mode, a one-line code change rebuilt in under 1 ms, confirming the sub-100 ms incremental claim on desktop hardware.</p>
+
+    <p>The friction starts the moment you step outside the monorepo. Rattle ships with no package manager, no lockfile, and a Bazel-only layout. Early community efforts like <a href="https://github.com/Zdgsd/rattle-pm">rattle-pm</a> experiment with fetching git tags for standalone specs, yet there wasn't a clean way to resolve multi-crate dependency graphs, lock library order, and enforce cache safety outside Bazel.</p>
+
+    <h2>The Soundness Hole Documented in the Build Cache</h2>
+
+    <p>Anthropic's own proof-assistant overview turns that missing packaging layer into a concrete security problem. Inside <code>antt/docs/overview.md</code>, the authors deserve real credit for stating plainly that "the cache is its weakest part" and that "stale yeses over a kept cache are known."</p>
+
+    <p>Their soundness record counts 31 historical cases where a false statement passed verification, and 21 of those came through the cache. Their threat model doc in <code>rattle/docs/THREAT_MODEL.md</code> spells out the exact hazard:</p>
+
+    <blockquote>
+      <p>"We have used an earlier fault of this kind to verify a false contract by running the prover's steps by hand."</p>
+    </blockquote>
+
+    <p>Outside Bazel, any build script that runs the prover step by step can inherit a stale cache folder beside an output file and accept a broken proof. On top of that, Rattle tracks libraries by plain name, and library link order affects which custom axioms apply.</p>
+
+    <p>I didn't want a leaky Python wrapper pretending to be verified. Rattle's standard library doesn't have process-spawning syscalls yet, and linking C or Python FFI voids end-to-end binary verification. So I split the architecture cleanly. The planner brain lives in pure, total Rattle across 28 functions proved with zero crate axioms, emitting a plain-text command plan over standard output. A small Python host runner handles OS execution, pinned git fetches, and transcript checks in 468 lines, backed by 367 lines for the optional mutation and audit-packet sidecar. Before exiting zero, the runner feeds its execution transcript right back into the planner for verification.</p>
+
+    <p>At the MIR theorem level, the planner library proves five invariants before touching disk: globally unique safe crate names, an acyclic dependency graph in topological postorder, zero-trust axiom and foreign-code closure, an exact cache-purge directive before every proved step, and lockfile contract-hash continuity. The sort loop also breaks ties lexicographically in code for deterministic library order.</p>
+
+    <figure>
+      <img
+        src="assets/fig1_zero_ffi_architecture.png"
+        alt="Zero-FFI hybrid architecture separating the proved Rattle planner from the thin host runner"
+        width="1600"
+        height="900"
+        loading="lazy"
+      >
+      <figcaption>Zero-FFI split: pure total Rattle planner emitting pre-step cache purges over stdout to a thin host runner.</figcaption>
+    </figure>
+
+    <h2>Where the Proofs Paid Off and Where They Hit a Wall</h2>
+
+    <p>Rattle caught a real bug in my own planner code on the very first proof pass. While writing a UTF-8 byte scanner to flag vacuous top-level specs, I checked slice bounds with <code>pos + 2 &lt; line.len()</code>. The prover rejected it on the spot for unsigned overflow on <code>pos + 2</code>. Rewriting the guard as <code>line.len() &gt;= 3 &amp;&amp; pos &lt; line.len() - 2</code> fixed it.</p>
+
+    <p>Building a three-crate financial showcase surfaced a practical gap: Rattle doesn't have a 128-bit integer primitive. Standard vault math overflows 64-bit integers quickly at realistic token amounts. Rather than capping the demo to toy numbers, I wrote a verified 128-bit multiply-and-divide library in pure Rattle using 64-step restoring long division. Switching the wide multiplication helper from bitwise shifts to native division and modulo let the default tactic close it automatically. The long-division loop needed a 10-lemma arithmetic helper file (one inductive power-of-two lemma and nine algebraic helpers), and the whole six-function vault crate cleared theorem proving in 1.14 seconds.</p>
+
+    <p>Rattle's own MIR typing pass still hit an internal ceiling on my 28-function planner even after both proof kernels verified every theorem. All 28 functions passed contract checking in 31.98 seconds and theorem proving in 30.91 seconds with zero crate axioms. Anthropic's separate proved kernel, compiled from source with zero elaborator, then rechecked all 444,878 items across both kernels in 8.19 seconds and passed. Yet <code>rattle typing</code> still returned <code>PartPasses</code> false on the command-builder function, reporting that it had the most variables even after I split it into two helpers. My three financial demo crates cleared every stage down to a verified 123,496-byte static binary with zero crate axioms, while the planner's thin stdio wrapper still links unproved until that upstream typing limit lifts.</p>
+
+    <figure>
+      <img
+        src="assets/fig3_measured_timings_rss.png"
+        alt="Measured Rattle compile, proof, and dual-kernel timings versus peak RSS in MiB on Ryzen 7 7800X3D"
+        width="1600"
+        height="900"
+        loading="lazy"
+      >
+      <figcaption>Measured wall-clock timings and uniform MiB peak RSS across unproved compiles, formal proofs, and dual-kernel checks.</figcaption>
+    </figure>
+
+    <h2>Probing the Exact Boundary of Formal Proofs</h2>
+
+    <p>Closing cache and axiom loopholes still leaves a deeper engineering boundary: a 100% proved contract can faithfully encode broken economics. The write-up <a href="https://modulovalue.com/blog/bugs-in-a-verified-parser/">Three bugs in Anthropic's verified Rattle parser</a> demonstrated real bugs inside a formally proved parser where the spec drifted from intent, and Anthropic's own Rattle skill file warns directly:</p>
+
+    <blockquote>
+      <p>"A contract can be too weak and still prove. Cover each case of the result and the new state, then break the body on purpose and check that the build refuses it."</p>
+    </blockquote>
+
+    <p>Trust checks stop smuggled axioms and silent contract weakening on a controlled benchmark suite. When a test dependency imported the excluded-middle axiom without allowlisting it, the prover exited 1 and named the axiom verbatim. When another dependency zeroed a payout field and weakened its postcondition so it still proved without adding any axioms, hashing the normalized contract tokens against the lockfile caught the semantic drift immediately: <code>1b0781f87f2f48b1</code> versus <code>b8fadb5f41aa4ac9</code>.</p>
+
+    <p>Automated contract mutation catches under-specified postconditions. My first benchmark vault checked total asset conservation and total share addition, deliberately omitting the exact share formula. It cleared theorem proving in 0.80 seconds, axiom-free. Then my mutator flipped <code>==</code> to <code>!=</code> on line 27, routing normal deposits onto the initial-deposit branch. The proof still passed. On a tightly specified addition control (<code>result &#x2261; p.a + p.b</code>), flipping <code>+</code> to <code>-</code> failed immediately with native counterexamples.</p>
+
+    <p>Formal proofs and mutation testing both stop when a flaw is written straight into the formula. In my second benchmark fixture, I tightened the vault's postcondition to pin down the exact integer-floor division while deliberately leaving out a nonzero-share guarantee:</p>
+
+    <pre><code>ensures {
+    (v.new.total_assets &#x2261; v.old.total_assets + assets)
+        &#x00d7; (v.new.total_shares &#x2261; v.old.total_shares + result)
+        &#x00d7; ((v.old.total_shares &#x2261; 0 &#x2192; result &#x2261; assets)
+            &#x00d7; (0 &lt; v.old.total_shares &#x2192; 0 &lt; v.old.total_assets
+                &#x2192; result &#x2261; (assets * v.old.total_shares) / v.old.total_assets))
+}</code></pre>
+
+    <p>That tighter function cleared MIR verification in 3.33 seconds with no axioms, and now the mutator killed the <code>==</code> to <code>!=</code> flip. Then I executed it inside a separate unproved x86-64 test harness running a classic four-step first-depositor inflation trace: the attacker deposits 1 unit, donates 1,000,000 units straight to the vault, a victim deposits 500,000 units, and the attacker redeems one share.</p>
+
+    <pre><code>CASE2B_PROVED_DRAIN: victim_shares=0 attacker_payout=1500001</code></pre>
+
+    <p>Because <code>0 &lt; result</code> wasn't part of the contract, the prover verified the rounding-to-zero behavior as specified. Mutation couldn't flag it because the code matched the flawed formula. Catching it took handing the exported contract to a cold adversarial reviewer with zero warm author context and one mandate: hunt missing economic invariants.</p>
+
+    <figure>
+      <img
+        src="assets/fig2_three_layer_boundary.png"
+        alt="Empirical 3-layer verification boundary across Case 1A, 1B, 2A, 2B, and UMine jackpot-guard"
+        width="1600"
+        height="900"
+        loading="lazy"
+      >
+      <figcaption>Empirical boundary map across five live receipts: where trust locks, contract mutation, and cold review each catch failures.</figcaption>
+    </figure>
+
+    <h2>What Pre-Launch Cold Review Caught on a Real Bitcoin Binary</h2>
+
+    <p>Unlike the controlled vault benchmark, the second lesson came from production code I hadn't seeded with bugs. For my solo Bitcoin mining pool, I built an 84,352-byte static pre-hash coinbase verifier in Rattle that checks compact difficulty targets, block weight reserves, BIP34 block-height encoding, BIP141 witness commitments, and exact satoshi payout conservation before a job goes out.</p>
+
+    <p>The binary cleared full machine-code verification with zero axioms and zero open goals. Crucially, though, only three helper functions carried explicit postconditions: weight bounds, payout sum conservation, and witness prefix length. The three consensus-parsing functions were proved memory-safe, panic-free, and terminating, yet carried zero functional Bitcoin specifications.</p>
+
+    <p>A cold review before commit caught five real gaps the green machine-code verdict couldn't see. Three were live Bitcoin consensus mismatches: BIP34 signed minimal script-number encoding where <code>[0x01, 0x80]</code> passed for height 128, zero-shift compact difficulty targets, and latching on the first witness commitment output instead of Bitcoin's BIP141 last-output rule. The other two were trailing frame bytes and a stale prover cache directory left inside the git tree. All five were fixed, re-proved cleanly, and locked down with 14 audit regression tests inside a 60-test passing suite before anything shipped.</p>
+
+    <h2>How to Tell If a Rattle Proof Actually Means Anything</h2>
+
+    <p>If you're auditing a Rattle crate or testing formal verification on your own machine, five concrete checks separate real assurance from formal-verification theater:</p>
+
+    <ol>
+      <li>Purge every cache folder beside the output before each contracts, theorem, typing, and verdict step, or pass <code>--no-cache</code>. Don't trust a warm cache for a verdict of record.</li>
+      <li>Recheck finished cache directories through Anthropic's separate proved kernel using <code>antt-core --kernel both</code> with an explicit <code>--allow-axioms</code> allowlist so the 410,000-line elaborator sits outside your trust chain.</li>
+      <li>Inspect emitted axiom files across the whole transitive dependency graph, and pin normalized contract token hashes in a lockfile so a dependency can't weaken its guarantees without breaking the build.</li>
+      <li>Mutate operators and branch conditions inside function bodies and rerun theorem checking. Any surviving mutant exposes a contract too weak to constrain its implementation.</li>
+      <li>Hand the exported contracts to a fresh reviewer who never saw your implementation reasoning, and ask for valid inputs that satisfy every postcondition while breaking domain reality. Flag any function that only proves memory safety without a functional spec.</li>
+    </ol>
+
+    <p>Anthropic built something rare in Rattle: a fast, open, unusually candid testbed for machine-checked systems code. Two open questions will decide if a verified package layer grows into a real ecosystem: will Anthropic lift Rattle's MIR typing limit on multi-step functions, and will engineers outside systems and finance actually maintain loop invariants for everyday software?</p>
+
+    <h2>Appendix: Reproducibility and References</h2>
+
+    <p>All runs executed on December 19, 2026 on one Ryzen 7 7800X3D workstation in WSL2 Ubuntu 24.04 (48 GB WSL2 cap out of 64 GB RAM) against upstream <a href="https://github.com/anthropics/rattle">anthropics/rattle</a> at commit 3237c14 (<code>build/rattle</code> SHA-256 <code>f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0</code>). Full per-crate commands, memory peaks, and build logs live in <a href="https://github.com/adamm285-dev/rattle-scales/blob/main/docs/BREAK_LOG.md">docs/BREAK_LOG.md</a> inside the <a href="https://github.com/adamm285-dev/rattle-scales">rattle-scales</a> repository.</p>
+
+    <p>Proof-scope notes: both controlled vault fixtures cleared MIR verification with zero axioms while the four-step drain executed in a separate unproved 63,736-byte harness; dual-kernel checks via <code>antt-core</code> reported no crate-level axioms above the two built-in classical logic axioms used by Rattle's base Linux logic cache (<code>Prim.Axiom.ac</code> and <code>Prim.Axiom.lem</code>).</p>
+
+    <p>References: <a href="https://github.com/anthropics/rattle">anthropics/rattle</a>, <a href="https://modulovalue.com/blog/bugs-in-a-verified-parser/">Three bugs in Anthropic's verified Rattle parser</a>, and <a href="https://github.com/Zdgsd/rattle-pm">Zdgsd/rattle-pm</a>. Source code, proofs, and tests live at <a href="https://github.com/adamm285-dev/rattle-scales">github.com/adamm285-dev/rattle-scales</a>; formal-methods and Rust compiler engineers are welcome to pull it and try to break the invariants, cache-purge proof, or mutation rules.</p>
+
+    <footer>
+      Published under Apache-2.0 &middot; <a href="https://github.com/adamm285-dev/rattle-scales">github.com/adamm285-dev/rattle-scales</a>
+    </footer>
+  </main>
+</body>
+</html>

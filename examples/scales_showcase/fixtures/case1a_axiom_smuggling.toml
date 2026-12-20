@@ -1,0 +1,18 @@
+# Adversarial Fixture: Test Case 1A: rattle_logic Axiom / unproved Module Smuggling
+# Expected: `scales prove` rejects with DisallowedAxiom / UnprovedCrate (allowed_axioms = [], allow_unproved = []).
+
+[package]
+name = "bridge_codec_smuggled"
+version = "0.1.1"
+kind = "lib"
+root = "src/lib.rt"
+target = "x86_64-linux"
+
+[verification]
+proved = true
+require_e2e_proof = true
+allowed_axioms = []
+allow_unproved = []
+# Injected smuggling attempt:
+axioms = ["RattleLogic.Axiom.smuggled_injectivity"]
+unproved = ["domain"]

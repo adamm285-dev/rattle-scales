@@ -1,0 +1,69 @@
+#![targets("x86_64-linux")]
+
+// trace_cli: Static Linux CLI linking proved bridge_codec + vault_ledger,
+// executing canonical cross-chain encoding, domain-separated replay protection,
+// and vault deposit/redeem conservation checks.
+
+use alloc::vec::Vec;
+use std::io::{self, Errno};
+use bridge_codec::{CrossChainMsg, ReplaySet, encode_canonical, decode_canonical, check_and_mark_nonce};
+use vault_ledger::{VaultState, apply_deposit, apply_redeem};
+
+const STDOUT_FD: u32 = 1;
+
+#[unconfined]
+fn write_all(mut bytes: &[u8]) -> Result<(), Errno> {
+    while bytes.len() > 0 {
+        let written = io::write(STDOUT_FD, bytes)?;
+        bytes = bytes.split_at(written).1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let msg = CrossChainMsg {
+        src_chain: 1,
+        dst_chain: 42161,
+        app_id: 7,
+        nonce: 1,
+        sender: 1001,
+        recipient: 2002,
+        amount: 500_000,
+        fee: 100,
+    };
+    let wire = encode_canonical(msg);
+    let roundtrip = decode_canonical(&wire);
+
+    let mut replay = ReplaySet { entries: Vec::new() };
+    let first_accept = check_and_mark_nonce(
+        &mut replay,
+        roundtrip.src_chain,
+        roundtrip.dst_chain,
+        roundtrip.app_id,
+        roundtrip.nonce,
+    );
+    let duplicate_accept = check_and_mark_nonce(
+        &mut replay,
+        roundtrip.src_chain,
+        roundtrip.dst_chain,
+        roundtrip.app_id,
+        roundtrip.nonce,
+    );
+
+    let mut vault = VaultState {
+        total_assets: 1_000_000,
+        total_shares: 1_000_000,
+        virtual_offset: 1_000,
+    };
+    let shares = apply_deposit(&mut vault, roundtrip.amount);
+    if shares <= vault.total_shares && vault.total_shares <= 10_000_000 && vault.total_assets <= 10_000_000 {
+        let payout = apply_redeem(&mut vault, shares);
+        if roundtrip.nonce == 1 && first_accept && !duplicate_accept && shares > 0 && payout <= 500_000 {
+            let _ = write_all(b"TRACE_CLI_PROVED_OK: roundtrip=1 replay_first=true replay_dup=false shares>0 conservation=ok\n");
+            return 0;
+        }
+    }
+    let _ = write_all(b"TRACE_CLI_FAIL\n");
+    1
+}

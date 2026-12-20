@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌, ◌≡◌
+from Rattle.vault_ledger.crate.given use mul_div_floor-given
+
+abbrev pub mul_div_floor {𝓁} : mul_div_floor-given {𝓁, _}
+mul_div_floor = record {
+    loop-bit = λ now.
+        (now.bit ≤ 64)
+        × (now.rem_hi < now.c)
+        × (now.q * 2 ^ now.bit < 2 ^ 64)
+        × (now.rem_lo % 2 ^ (64 - now.bit) ≡ 0)
+        × ((now.q * 2 ^ now.bit) * now.c + now.rem_hi * 2 ^ now.bit + now.rem_lo / 2 ^ (64 - now.bit)
+            ≡ now.a * now.b);
+    loop-bit-measure = λ now. now.bit
+}

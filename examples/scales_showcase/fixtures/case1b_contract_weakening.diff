@@ -1,0 +1,9 @@
+--- a/examples/scales_showcase/bridge_codec/specs/Lib.antt
++++ b/examples/scales_showcase/bridge_codec/specs/Lib.antt
+@@ -5,4 +5,4 @@
+ abbrev pub encode_model (m : CrossChainMsg) : List ℕ =
+     m.src_chain ∷ m.dst_chain ∷ m.app_id ∷ m.nonce ∷ m.sender ∷ m.recipient ∷ m.amount ∷ m.fee ∷ []
+ 
+ abbrev pub encode_injective (a b : CrossChainMsg) : Type 0 =
+-    encode_model a ≡ encode_model b → a ≡ b
++    encode_model a ≡ encode_model b → a.nonce ≡ b.nonce

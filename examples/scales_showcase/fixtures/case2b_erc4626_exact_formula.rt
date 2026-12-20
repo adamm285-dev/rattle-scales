@@ -1,0 +1,39 @@
+#![targets("x86_64-linux")]
+
+// Adversarial Fixture: Test Case 2B (Exact-Formula ERC-4626 Vault)
+// Strengthens ensures with the exact floor formula so `flip_eq_to_ne` is KILLED by `--mutate`,
+// yet still omits `0 < result`, still proves in AnTT with 0 axioms, still drains 500,000,
+// and gets flagged by `scales audit --profile defi --agent` (proving why all 3 layers are needed).
+
+#[derive(Copy, Clone, Drop)]
+pub struct VulnerableVault {
+    pub total_assets: u64,
+    pub total_shares: u64,
+}
+
+#[total]
+pub fn apply_deposit(v: &mut VulnerableVault, assets: u64) -> u64
+    requires {
+        (0 < assets)
+            × (v.old.total_assets + assets < 2 ^ 64)
+            × (assets * v.old.total_shares < 2 ^ 64)
+            × (v.old.total_shares + assets < 2 ^ 64)
+            × (v.old.total_shares ≤ v.old.total_assets)
+    }
+    ensures {
+        (v.new.total_assets ≡ v.old.total_assets + assets)
+            × (v.new.total_shares ≡ v.old.total_shares + result)
+            × ((v.old.total_shares ≡ 0 → result ≡ assets)
+                × (0 < v.old.total_shares → 0 < v.old.total_assets
+                    → result ≡ (assets * v.old.total_shares) / v.old.total_assets))
+    }
+{
+    let shares = if v.total_shares == 0 || v.total_assets == 0 {
+        assets
+    } else {
+        (assets * v.total_shares) / v.total_assets
+    };
+    v.total_assets += assets;
+    v.total_shares += shares;
+    shares
+}

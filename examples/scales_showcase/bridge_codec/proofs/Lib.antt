@@ -1,0 +1,5 @@
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+pub mod Replay
+pub from Rattle.bridge_codec.crate.proofs.Replay use
+    check_and_mark_nonce-returns-then-nonce-nonce,
+    check_and_mark_nonce-returns

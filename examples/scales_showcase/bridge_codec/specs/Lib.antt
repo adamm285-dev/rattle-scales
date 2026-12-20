@@ -1,0 +1,42 @@
+-- Formal AnTT Specifications for bridge_codec (64-byte decode_bytes + domain-separated replay membership)
+from RattleGenerated.Prelude use Bool, List, None, Some, [], eqb, false, length, true, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌||◌, ◌≡◌, ◌∷◌
+from native.List use get_elem?
+from Rattle.bridge_codec.types use CrossChainMsg, ReplayKey
+
+abbrev pub get_byte : List ℕ → ℕ → ℕ
+get_byte bs i = elim (get_elem? bs i) [ None ↦ 0 | Some x ↦ x ]
+
+abbrev pub read_u64_be_spec : List ℕ → ℕ → ℕ
+read_u64_be_spec bs off =
+    get_byte bs off * 72057594037927936
+        + get_byte bs (off + 1) * 281474976710656
+        + get_byte bs (off + 2) * 1099511627776
+        + get_byte bs (off + 3) * 4294967296
+        + get_byte bs (off + 4) * 16777216
+        + get_byte bs (off + 5) * 65536
+        + get_byte bs (off + 6) * 256
+        + get_byte bs (off + 7)
+
+abbrev pub decode_bytes : List ℕ → CrossChainMsg
+decode_bytes bs = record {
+    src_chain = read_u64_be_spec bs 0;
+    dst_chain = read_u64_be_spec bs 8;
+    app_id = read_u64_be_spec bs 16;
+    nonce = read_u64_be_spec bs 24;
+    sender = read_u64_be_spec bs 32;
+    recipient = read_u64_be_spec bs 40;
+    amount = read_u64_be_spec bs 48;
+    fee = read_u64_be_spec bs 56
+}
+
+abbrev pub key_eq : ReplayKey → ℕ → ℕ → ℕ → ℕ → Bool
+key_eq k sc dc app n =
+    eqb k.src_chain sc && eqb k.dst_chain dc && eqb k.app_id app && eqb k.nonce n
+
+abbrev pub has_key : List ReplayKey → ℕ → ℕ → ℕ → ℕ → Type 0
+has_key xs sc dc app n =
+    (j : ℕ) × (j < length xs) × ((k : ReplayKey) × (get_elem? xs j ≡ Some k) × (key_eq k sc dc app n ≡ true))
+
+abbrev pub no_key : List ReplayKey → ℕ → ℕ → ℕ → ℕ → Type 0
+no_key xs sc dc app n =
+    (j : ℕ) → j < length xs → (k : ReplayKey) → get_elem? xs j ≡ Some k → key_eq k sc dc app n ≡ false

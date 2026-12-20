@@ -1,0 +1,97 @@
+-- Formal AnTT Specifications for Coil's 5 Proved Invariants (docs/BLUEPRINT.md §2)
+-- Zero vacuous `= ⊤` stubs: every invariant is a concrete machine-checkable predicate.
+
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], cond, eqb, false,
+    inl, inr, leb, length, ltb, not, refl, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌<◌, ◌>◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?
+from Rattle.scales_core.types use CrateInfo, PlanStep, TranscriptRecord
+
+-- Constructive byte-list membership
+abbrev pub bytes_in_list : List ℕ → List (List ℕ) → Type 0
+bytes_in_list needle haystack =
+    (idx : ℕ) × (get_elem? haystack idx ≡ Some needle)
+
+-- Safe crate-name byte predicate: [A-Za-z0-9_-]
+abbrev pub is_safe_name_byte : ℕ → Bool
+is_safe_name_byte b =
+    (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57) || eqb b 95 || eqb b 45
+
+abbrev pub is_safe_crate_name : List ℕ → Type 0
+is_safe_crate_name name =
+    (0 < length name)
+    × ((k : ℕ) → (b : ℕ) → get_elem? name k ≡ Some b → is_safe_name_byte b ≡ true)
+
+-- Helper: whether a StepKind tag represents a proved rattle step
+-- (Contracts = 6, Theorem = 7, Typing = 8, Verdict = 9; PurgeCache = 0)
+abbrev pub is_proved_step_tag : ℕ → Bool
+is_proved_step_tag tag =
+    eqb tag 6 || eqb tag 7 || eqb tag 8 || eqb tag 9
+
+-- Invariant 2: Global Crate-Name Uniqueness + Safe Name Guarantee (rules.bzl:18-19)
+abbrev pub all_names_distinct : List CrateInfo → Type 0
+all_names_distinct crates =
+    ((i j : ℕ) → (ci cj : CrateInfo)
+        → i < length crates → j < length crates → i ≢ j
+        → get_elem? crates i ≡ Some ci → get_elem? crates j ≡ Some cj
+        → ci.name ≢ cj.name)
+    × ((i : ℕ) → (ci : CrateInfo) → i < length crates → get_elem? crates i ≡ Some ci
+        → is_safe_crate_name ci.name)
+
+-- Invariant 1: Acyclic DAG + Canonical Postorder (THREAT_MODEL.md library-order fix)
+abbrev pub is_topo_postorder : List CrateInfo → List ℕ → Type 0
+is_topo_postorder crates ord =
+    (length ord ≡ length crates)
+    × ((k : ℕ) → (cid : ℕ) → k < length ord → get_elem? ord k ≡ Some cid → cid < length crates)
+    × ((i j : ℕ) → (ci cj : ℕ) → i < length ord → j < length ord → i ≢ j
+        → get_elem? ord i ≡ Some ci → get_elem? ord j ≡ Some cj → ci ≢ cj)
+    × ((c_pos : ℕ) → (cid : ℕ) → (c : CrateInfo) → (d_idx : ℕ) → (dep_id : ℕ)
+        → get_elem? ord c_pos ≡ Some cid
+        → get_elem? crates cid ≡ Some c
+        → get_elem? c.deps d_idx ≡ Some dep_id
+        → (d_pos : ℕ) × (get_elem? ord d_pos ≡ Some dep_id) × (d_pos < c_pos))
+
+-- Invariant 3: Zero-Trust Proof, Axiom & Foreign Closure (REFERENCE.md:383-395)
+abbrev pub trust_closed : List CrateInfo → Bool → List (List ℕ) → List (List ℕ) → Type 0
+trust_closed crates require_e2e allowed_axioms allow_unproved =
+    (i : ℕ) → (c : CrateInfo) → get_elem? crates i ≡ Some c
+        → ((c.proved ≡ true ⊎ bytes_in_list c.name allow_unproved)
+            × (require_e2e ≡ true → c.foreign ≡ false)
+            × ((a : ℕ) → (ax : List ℕ) → get_elem? c.axioms a ≡ Some ax
+                → bytes_in_list ax allowed_axioms))
+
+-- Invariant 4: Every Proved Step Immediately Preceded by Exact Matching PurgeCache (proofs.bzl:165)
+abbrev pub every_proved_preceded_by_purge : List PlanStep → Type 0
+every_proved_preceded_by_purge steps =
+    (i : ℕ) → (s : PlanStep) → get_elem? steps i ≡ Some s
+        → is_proved_step_tag s.kind_tag ≡ true
+        → (0 < i)
+            × ((prev : PlanStep) → get_elem? steps (i - 1) ≡ Some prev
+                → (prev.kind_tag ≡ 0)
+                    × (prev.crate_id ≡ s.crate_id)
+                    × (prev.cache_target ≡ s.cache_target))
+
+-- Invariant 5: Coil.lock Contract-Hash Continuity & .verdict.axioms Allowlist
+abbrev pub no_contract_drift : List CrateInfo → Type 0
+no_contract_drift crates =
+    (i : ℕ) → (c : CrateInfo) → get_elem? crates i ≡ Some c
+        → 0 < length c.locked_contract_hash
+        → c.contract_hash ≡ c.locked_contract_hash
+
+abbrev pub axioms_allowed : List (List ℕ) → List (List ℕ) → Type 0
+axioms_allowed verdict allowed =
+    (i : ℕ) → (ax : List ℕ) → get_elem? verdict i ≡ Some ax → bytes_in_list ax allowed
+
+-- Bind Execution Transcript 1-to-1 to Emitted Plan (prevents dropped steps)
+abbrev pub transcript_valid : List PlanStep → List TranscriptRecord → Type 0
+transcript_valid plan records =
+    (length records ≡ length plan)
+    × ((i : ℕ) → (p : PlanStep) → (r : TranscriptRecord)
+        → get_elem? plan i ≡ Some p
+        → get_elem? records i ≡ Some r
+        → (r.kind_tag ≡ p.kind_tag)
+            × (r.crate_id ≡ p.crate_id)
+            × (r.exit_code ≡ 0)
+            × (is_proved_step_tag p.kind_tag ≡ true → r.cache_absent_before ≡ true))

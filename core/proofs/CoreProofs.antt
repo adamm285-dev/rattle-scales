@@ -1,0 +1,142 @@
+-- Constructive List lemmas for coil_core proofs (zero axioms)
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌||◌, ◌⊎◌
+from native.List use get_elem?, set, take
+from Rattle.scales_core.types use PlanStep
+from Rattle.scales_core.specs use is_proved_step_tag, every_proved_preceded_by_purge
+
+pub get_elem_lt : {A : Type 0} → (xs : List A) → (i : ℕ) → (x : A)
+    → get_elem? xs i ≡ Some x → i < length xs
+get_elem_lt [] _ _ h = grind_qf
+get_elem_lt (_ ∷ _) zero _ _ = grind_qf
+get_elem_lt (_ ∷ xs) (suc k) x h =
+    let ih = get_elem_lt xs k x h in
+    grind_qf
+
+pub list_ext : {A : Type 0} → (a b : List A)
+    → length a ≡ length b
+    → ((k : ℕ) → k < length a → get_elem? a k ≡ get_elem? b k) → a ≡ b
+list_ext [] [] _ _ = refl
+list_ext [] (_ ∷ _) hlen _ = grind_qf
+list_ext (_ ∷ _) [] hlen _ = grind_qf
+list_ext (x ∷ xs) (y ∷ ys) hlen heq =
+    let h0 = heq 0 grind_qf in
+    let htl = list_ext xs ys grind_qf (λ k hk. heq (suc k) grind_qf) in
+    grind_qf
+
+pub append_nil : {A : Type 0} → (xs : List A) → xs ++ [] ≡ xs
+append_nil [] = refl
+append_nil (x ∷ xs) =
+    let ih = append_nil xs in
+    grind_qf
+
+pub append_assoc : {A : Type 0} → (a b c : List A) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+append_assoc [] _ _ = refl
+append_assoc (x ∷ xs) b c =
+    let ih = append_assoc xs b c in
+    grind_qf
+
+pub take_all : {A : Type 0} → (xs : List A) → take (length xs) xs ≡ xs
+take_all [] = refl
+take_all (x ∷ xs) =
+    let ih = take_all xs in
+    grind_qf
+
+pub take_succ : {A : Type 0} → (xs : List A) → (i : ℕ) → (x : A)
+    → get_elem? xs i ≡ Some x → take (i + 1) xs ≡ take i xs ++ (x ∷ [])
+take_succ [] _ _ h = grind_qf
+take_succ (y ∷ ys) zero x h = grind_qf
+take_succ (y ∷ ys) (suc k) x h =
+    let ih = take_succ ys k x h in
+    grind_qf
+
+pub len_snoc : {A : Type 0} → (xs : List A) → (x : A) → length (xs ++ (x ∷ [])) ≡ length xs + 1
+len_snoc [] _ = refl
+len_snoc (_ ∷ xs) x =
+    let ih = len_snoc xs x in
+    grind_qf
+
+pub get_snoc_lt : {A : Type 0} → (xs : List A) → (x : A) → (k : ℕ) → k < length xs
+    → get_elem? (xs ++ (x ∷ [])) k ≡ get_elem? xs k
+get_snoc_lt [] _ _ hk = grind_qf
+get_snoc_lt (_ ∷ _) _ zero _ = refl
+get_snoc_lt (_ ∷ xs) x (suc k) hk = get_snoc_lt xs x k grind_qf
+
+pub get_snoc_eq : {A : Type 0} → (xs : List A) → (x : A)
+    → get_elem? (xs ++ (x ∷ [])) (length xs) ≡ Some x
+get_snoc_eq [] _ = refl
+get_snoc_eq (_ ∷ xs) x = get_snoc_eq xs x
+
+pub get_set_ne : {A : Type 0} → (xs : List A) → (i j : ℕ) → (v : A) → i ≢ j
+    → get_elem? (set xs i v) j ≡ get_elem? xs j
+get_set_ne [] _ _ _ _ = refl
+get_set_ne (_ ∷ _) zero zero _ hne = grind_qf
+get_set_ne (_ ∷ _) zero (suc _) _ _ = refl
+get_set_ne (_ ∷ _) (suc _) zero _ _ = refl
+get_set_ne (_ ∷ xs) (suc i) (suc j) v hne = get_set_ne xs i j v grind_qf
+
+pub get_set_eq : {A : Type 0} → (xs : List A) → (i : ℕ) → (v : A) → i < length xs
+    → get_elem? (set xs i v) i ≡ Some v
+get_set_eq [] _ _ hlt = grind_qf
+get_set_eq (_ ∷ _) zero _ _ = refl
+get_set_eq (_ ∷ xs) (suc i) v hlt = get_set_eq xs i v grind_qf
+
+pub lt_or_ge : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+lt_or_ge _ zero = inr grind_qf
+lt_or_ge zero (suc _) = inl grind_qf
+lt_or_ge (suc a) (suc b) =
+    elim (lt_or_ge a b) [
+    | inl h ↦ inl grind_qf
+    | inr h ↦ inr grind_qf
+    ]
+
+pub ep_push_non_proved : (steps : List PlanStep) → (s : PlanStep)
+    → every_proved_preceded_by_purge steps
+    → is_proved_step_tag s.kind_tag ≡ false
+    → every_proved_preceded_by_purge (steps ++ (s ∷ []))
+ep_push_non_proved steps s hsteps hnp i x hx hpr =
+    let hlen = len_snoc steps s in
+    let hlt = get_elem_lt (steps ++ (s ∷ [])) i x hx in
+    let heq = get_snoc_eq steps s in
+    let hlt_old : i < length steps =
+        grind_qf
+    in
+    let hxi = get_snoc_lt steps s i hlt_old in
+    let hres = hsteps i x grind_qf hpr in
+    (hres.0,
+        (λ prev hprev.
+            let hpi = get_snoc_lt steps s (i - 1) grind_qf in
+            hres.1 prev grind_qf))
+
+pub ep_push_pair : (steps : List PlanStep) → (p s : PlanStep)
+    → every_proved_preceded_by_purge steps
+    → p.kind_tag ≡ 0
+    → p.crate_id ≡ s.crate_id
+    → p.cache_target ≡ s.cache_target
+    → every_proved_preceded_by_purge ((steps ++ (p ∷ [])) ++ (s ∷ []))
+ep_push_pair steps p s hsteps htag hcid hcache =
+    let h1 : every_proved_preceded_by_purge (steps ++ (p ∷ [])) =
+        ep_push_non_proved steps p hsteps grind_qf
+    in
+    let hlen1 = len_snoc steps p in
+    let hlen2 = len_snoc (steps ++ (p ∷ [])) s in
+    let heq1 = get_snoc_eq steps p in
+    let heq2 = get_snoc_eq (steps ++ (p ∷ [])) s in
+    λ i x hx hpr.
+        let hlt = get_elem_lt ((steps ++ (p ∷ [])) ++ (s ∷ [])) i x hx in
+        let hcase = lt_or_ge i (length steps + 1) in
+        elim hcase [
+        | inl hlt_i ↦
+            let hxi = get_snoc_lt (steps ++ (p ∷ [])) s i grind_qf in
+            let hres = h1 i x grind_qf hpr in
+            (hres.0,
+                (λ prev hprev.
+                    let hlt1 = get_snoc_lt (steps ++ (p ∷ [])) s (i - 1) grind_qf in
+                    hres.1 prev grind_qf))
+        | inr hge_i ↦
+            (grind_qf,
+                (λ prev hprev.
+                    let hlt1 = get_snoc_lt (steps ++ (p ∷ [])) s (i - 1) grind_qf in
+                    grind_qf))
+        ]

@@ -1,0 +1,168 @@
+#![targets("x86_64-linux")]
+
+use alloc::vec::Vec;
+
+// bridge_codec: Canonical 64-byte CrossChainMsg encoding/decoding + domain-separated ReplaySet.
+
+#[derive(Copy, Clone, Drop)]
+pub struct CrossChainMsg {
+    pub src_chain: u64,
+    pub dst_chain: u64,
+    pub app_id: u64,
+    pub nonce: u64,
+    pub sender: u64,
+    pub recipient: u64,
+    pub amount: u64,
+    pub fee: u64,
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct ReplayKey {
+    pub src_chain: u64,
+    pub dst_chain: u64,
+    pub app_id: u64,
+    pub nonce: u64,
+}
+
+#[derive(Drop)]
+pub struct ReplaySet {
+    pub entries: Vec<ReplayKey>,
+}
+
+#[total]
+fn read_u64_be(src: &[u8], offset: usize) -> u64
+    requires { offset + 8 ≤ length src.now }
+    ensures { result ≡ specs.read_u64_be_spec src.now offset }
+{
+    (src[offset] as u64) * 72057594037927936
+        + (src[offset + 1] as u64) * 281474976710656
+        + (src[offset + 2] as u64) * 1099511627776
+        + (src[offset + 3] as u64) * 4294967296
+        + (src[offset + 4] as u64) * 16777216
+        + (src[offset + 5] as u64) * 65536
+        + (src[offset + 6] as u64) * 256
+        + (src[offset + 7] as u64)
+}
+
+#[total]
+pub fn encode_canonical(msg: CrossChainMsg) -> [u8; 64]
+    ensures { specs.decode_bytes result ≡ msg }
+{
+    [
+        ((msg.src_chain / 72057594037927936) % 256) as u8,
+        ((msg.src_chain / 281474976710656) % 256) as u8,
+        ((msg.src_chain / 1099511627776) % 256) as u8,
+        ((msg.src_chain / 4294967296) % 256) as u8,
+        ((msg.src_chain / 16777216) % 256) as u8,
+        ((msg.src_chain / 65536) % 256) as u8,
+        ((msg.src_chain / 256) % 256) as u8,
+        (msg.src_chain % 256) as u8,
+        ((msg.dst_chain / 72057594037927936) % 256) as u8,
+        ((msg.dst_chain / 281474976710656) % 256) as u8,
+        ((msg.dst_chain / 1099511627776) % 256) as u8,
+        ((msg.dst_chain / 4294967296) % 256) as u8,
+        ((msg.dst_chain / 16777216) % 256) as u8,
+        ((msg.dst_chain / 65536) % 256) as u8,
+        ((msg.dst_chain / 256) % 256) as u8,
+        (msg.dst_chain % 256) as u8,
+        ((msg.app_id / 72057594037927936) % 256) as u8,
+        ((msg.app_id / 281474976710656) % 256) as u8,
+        ((msg.app_id / 1099511627776) % 256) as u8,
+        ((msg.app_id / 4294967296) % 256) as u8,
+        ((msg.app_id / 16777216) % 256) as u8,
+        ((msg.app_id / 65536) % 256) as u8,
+        ((msg.app_id / 256) % 256) as u8,
+        (msg.app_id % 256) as u8,
+        ((msg.nonce / 72057594037927936) % 256) as u8,
+        ((msg.nonce / 281474976710656) % 256) as u8,
+        ((msg.nonce / 1099511627776) % 256) as u8,
+        ((msg.nonce / 4294967296) % 256) as u8,
+        ((msg.nonce / 16777216) % 256) as u8,
+        ((msg.nonce / 65536) % 256) as u8,
+        ((msg.nonce / 256) % 256) as u8,
+        (msg.nonce % 256) as u8,
+        ((msg.sender / 72057594037927936) % 256) as u8,
+        ((msg.sender / 281474976710656) % 256) as u8,
+        ((msg.sender / 1099511627776) % 256) as u8,
+        ((msg.sender / 4294967296) % 256) as u8,
+        ((msg.sender / 16777216) % 256) as u8,
+        ((msg.sender / 65536) % 256) as u8,
+        ((msg.sender / 256) % 256) as u8,
+        (msg.sender % 256) as u8,
+        ((msg.recipient / 72057594037927936) % 256) as u8,
+        ((msg.recipient / 281474976710656) % 256) as u8,
+        ((msg.recipient / 1099511627776) % 256) as u8,
+        ((msg.recipient / 4294967296) % 256) as u8,
+        ((msg.recipient / 16777216) % 256) as u8,
+        ((msg.recipient / 65536) % 256) as u8,
+        ((msg.recipient / 256) % 256) as u8,
+        (msg.recipient % 256) as u8,
+        ((msg.amount / 72057594037927936) % 256) as u8,
+        ((msg.amount / 281474976710656) % 256) as u8,
+        ((msg.amount / 1099511627776) % 256) as u8,
+        ((msg.amount / 4294967296) % 256) as u8,
+        ((msg.amount / 16777216) % 256) as u8,
+        ((msg.amount / 65536) % 256) as u8,
+        ((msg.amount / 256) % 256) as u8,
+        (msg.amount % 256) as u8,
+        ((msg.fee / 72057594037927936) % 256) as u8,
+        ((msg.fee / 281474976710656) % 256) as u8,
+        ((msg.fee / 1099511627776) % 256) as u8,
+        ((msg.fee / 4294967296) % 256) as u8,
+        ((msg.fee / 16777216) % 256) as u8,
+        ((msg.fee / 65536) % 256) as u8,
+        ((msg.fee / 256) % 256) as u8,
+        (msg.fee % 256) as u8,
+    ]
+}
+
+#[total]
+pub fn decode_canonical(raw: &[u8; 64]) -> CrossChainMsg
+    ensures { result ≡ specs.decode_bytes raw.now }
+{
+    CrossChainMsg {
+        src_chain: read_u64_be(raw, 0),
+        dst_chain: read_u64_be(raw, 8),
+        app_id: read_u64_be(raw, 16),
+        nonce: read_u64_be(raw, 24),
+        sender: read_u64_be(raw, 32),
+        recipient: read_u64_be(raw, 40),
+        amount: read_u64_be(raw, 48),
+        fee: read_u64_be(raw, 56),
+    }
+}
+
+#[total]
+pub fn check_and_mark_nonce(
+    set: &mut ReplaySet,
+    src_chain: u64,
+    dst_chain: u64,
+    app_id: u64,
+    nonce: u64,
+) -> bool
+    ensures {
+        (specs.has_key set.new.entries src_chain dst_chain app_id nonce)
+            × (result ≡ false → specs.has_key set.old.entries src_chain dst_chain app_id nonce)
+            × (result ≡ true → specs.no_key set.old.entries src_chain dst_chain app_id nonce)
+    }
+{
+    let mut i: usize = 0;
+    while i < set.entries.len() {
+        let e = set.entries[i];
+        if e.src_chain == src_chain
+            && e.dst_chain == dst_chain
+            && e.app_id == app_id
+            && e.nonce == nonce
+        {
+            return false;
+        }
+        i += 1;
+    }
+    set.entries.push(ReplayKey {
+        src_chain,
+        dst_chain,
+        app_id,
+        nonce,
+    });
+    true
+}

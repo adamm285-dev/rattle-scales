@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget, ℕ, false, length, Some, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.List use get_elem?
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bridge_codec.crate.given use check_and_mark_nonce-given
+from Rattle.bridge_codec.specs use key_eq
+
+abbrev pub check_and_mark_nonce {𝓁} : check_and_mark_nonce-given {𝓁, _}
+check_and_mark_nonce = record {
+    loop-i = λ now.
+        (now.i ≤ length now.set.old.entries)
+        × ((j : ℕ) → j < now.i → (k : _) → get_elem? now.set.old.entries j ≡ Some k →
+            key_eq k now.src_chain now.dst_chain now.app_id now.nonce ≡ false);
+    loop-i-measure = λ now. length now.set.entries - now.i
+}

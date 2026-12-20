@@ -1,0 +1,647 @@
+#![targets("x86_64-linux")]
+
+// Coil Verified Planner Core (Zero-FFI Pure #[total] Rattle + AnTT)
+// Owns all parsing, DAG resolution, trust closure, command emission,
+// lockfile contract-hash drift detection, transcript verification,
+// tree formatting, and pattern-shadowing / vacuous-spec linting.
+
+pub const APP_NAME: &str = "scales";
+
+// Canonical StepKind numeric tags matching core/specs/Lib.antt
+pub const TAG_PURGE_CACHE: u64 = 0;
+pub const TAG_INTERFACE: u64 = 1;
+pub const TAG_BODIES: u64 = 2;
+pub const TAG_OBJECT: u64 = 3;
+pub const TAG_LINK: u64 = 4;
+pub const TAG_LOGIC: u64 = 5;
+pub const TAG_CONTRACTS: u64 = 6;
+pub const TAG_THEOREM: u64 = 7;
+pub const TAG_TYPING: u64 = 8;
+pub const TAG_VERDICT: u64 = 9;
+pub const TAG_PRINT: u64 = 10;
+
+#[derive(Drop)]
+pub struct CrateInfo {
+    pub id: usize,
+    pub name: Vec<u8>,
+    pub version: Vec<u8>,
+    pub is_bin: bool,
+    pub root_path: Vec<u8>,
+    pub proved: bool,
+    pub foreign: bool,
+    pub source_hash: Vec<u8>,
+    pub contract_hash: Vec<u8>,
+    pub locked_contract_hash: Vec<u8>,
+    pub deps: Vec<usize>,
+    pub axioms: Vec<Vec<u8>>,
+}
+
+#[derive(Drop)]
+pub struct PlanStep {
+    pub kind_tag: u64,
+    pub crate_id: usize,
+    pub cache_target: Vec<u8>,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Drop)]
+pub struct TranscriptRecord {
+    pub kind_tag: u64,
+    pub crate_id: usize,
+    pub exit_code: u64,
+    pub cache_absent_before: bool,
+    pub output_sha256: Vec<u8>,
+}
+
+#[derive(Copy, Clone, Drop)]
+pub enum PlanError {
+    InvalidCrateName,
+    DuplicateCrateName,
+    DependencyCycle,
+    UnprovedCrate,
+    ForeignCrateForbidden,
+    DisallowedAxiom,
+    ContractDrift,
+    VerdictAxiomDisallowed,
+    TranscriptViolation,
+    MalformedInput,
+}
+
+#[total]
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool
+    ensures { (result ≡ true → a.now ≡ b.now) × (result ≡ false → a.now ≢ b.now) }
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let limit = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < limit {
+        if a[i] < b[i] {
+            return true;
+        }
+        if a[i] > b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+#[total]
+pub fn is_safe_name_byte(b: u8) -> bool
+    ensures { result ≡ specs.is_safe_name_byte b }
+{
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+// Bug 1 Fix: Reject empty names, path traversal (`..`, `/`), and shell metacharacters at the planner root.
+#[total]
+pub fn is_safe_crate_name(name: &[u8]) -> bool
+    ensures { result ≡ true → specs.is_safe_crate_name name.now }
+{
+    if name.len() == 0 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < name.len() {
+        if !is_safe_name_byte(name[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn push_bytes(dst: &mut Vec<u8>, src: &[u8])
+    ensures { dst.new ≡ dst.old ++ src.now }
+{
+    let mut i: usize = 0;
+    while i < src.len() {
+        dst.push(src[i]);
+        i += 1;
+    }
+}
+
+#[total]
+pub fn build_line(prefix: &[u8], mid: &[u8], suffix: &[u8]) -> Vec<u8>
+    ensures { result ≡ (prefix.now ++ mid.now) ++ suffix.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, prefix);
+    push_bytes(&mut out, mid);
+    push_bytes(&mut out, suffix);
+    out
+}
+
+// Invariant 2: Global Crate-Name Uniqueness + Safe Name Validation (rules.bzl:18-19 fix)
+#[total]
+pub fn check_unique_names(crates: &[CrateInfo]) -> Result<(), PlanError>
+    ensures ok { result ≡ Ok tt → specs.all_names_distinct crates.now }
+{
+    let n = crates.len();
+    let mut i: usize = 0;
+    while i < n {
+        if !is_safe_crate_name(&crates[i].name) {
+            return Err(PlanError::InvalidCrateName);
+        }
+        let mut j: usize = i + 1;
+        while j < n {
+            if bytes_eq(&crates[i].name, &crates[j].name) {
+                return Err(PlanError::DuplicateCrateName);
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// Invariant 1: Acyclic DAG + Canonical Lexicographic Postorder (THREAT_MODEL.md library-order fix)
+#[total]
+pub fn topo_sort_postorder(crates: &[CrateInfo]) -> Result<Vec<usize>, PlanError>
+    requires { length crates.now ≤ 4096 }
+    ensures ok { (ord : List ℕ) → result ≡ Ok ord → specs.is_topo_postorder crates.now ord }
+{
+    let n = crates.len();
+    let mut placed: Vec<bool> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        placed.push(false);
+        i += 1;
+    }
+
+    let mut order: Vec<usize> = Vec::new();
+    let mut step: usize = 0;
+    while step < n {
+        let mut best_idx: usize = n;
+        let mut cand: usize = 0;
+        while cand < n {
+            if !placed[cand] {
+                let mut deps_ready = true;
+                let deps = &crates[cand].deps;
+                let mut d: usize = 0;
+                while d < deps.len() {
+                    let dep_id = deps[d];
+                    if dep_id >= n || !placed[dep_id] {
+                        deps_ready = false;
+                    }
+                    d += 1;
+                }
+                if deps_ready {
+                    if best_idx == n || bytes_lt(&crates[cand].name, &crates[best_idx].name) {
+                        best_idx = cand;
+                    }
+                }
+            }
+            cand += 1;
+        }
+        if best_idx == n {
+            return Err(PlanError::DependencyCycle);
+        }
+        placed[best_idx] = true;
+        order.push(best_idx);
+        step += 1;
+    }
+    Ok(order)
+}
+
+#[total]
+pub fn name_in_list(needle: &[u8], haystack: &[Vec<u8>]) -> bool
+    ensures { result ≡ true → specs.bytes_in_list needle.now haystack.now }
+{
+    let mut i: usize = 0;
+    while i < haystack.len() {
+        if bytes_eq(needle, &haystack[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Invariant 3: Zero-Trust Proof, Axiom & Foreign Closure (REFERENCE.md:383-395)
+#[total]
+pub fn check_trust_closure(
+    crates: &[CrateInfo],
+    require_e2e_proof: bool,
+    allowed_axioms: &[Vec<u8>],
+    allow_unproved: &[Vec<u8>],
+) -> Result<(), PlanError>
+    ensures ok {
+        result ≡ Ok tt
+            → specs.trust_closed crates.now require_e2e_proof allowed_axioms.now allow_unproved.now
+    }
+{
+    let mut i: usize = 0;
+    while i < crates.len() {
+        let c = &crates[i];
+        if !c.proved && !name_in_list(&c.name, allow_unproved) {
+            return Err(PlanError::UnprovedCrate);
+        }
+        if require_e2e_proof && c.foreign {
+            return Err(PlanError::ForeignCrateForbidden);
+        }
+        let mut a: usize = 0;
+        while a < c.axioms.len() {
+            if !name_in_list(&c.axioms[a], allowed_axioms) {
+                return Err(PlanError::DisallowedAxiom);
+            }
+            a += 1;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// Invariant 4 (Bug 2 Fix): Every Proved Step Immediately Preceded by Exact Matching PurgeCache
+#[total]
+pub fn push_non_proved(steps: &mut Vec<PlanStep>, kind_tag: u64, crate_id: usize, payload: Vec<u8>)
+    requires {
+        specs.every_proved_preceded_by_purge steps.old
+            × (specs.is_proved_step_tag kind_tag ≡ false)
+    }
+    ensures { specs.every_proved_preceded_by_purge steps.new }
+{
+    steps.push(PlanStep {
+        kind_tag,
+        crate_id,
+        cache_target: Vec::new(),
+        payload,
+    });
+}
+
+#[total]
+pub fn push_proved_pair(
+    steps: &mut Vec<PlanStep>,
+    crate_id: usize,
+    kind_tag: u64,
+    cache_target_1: Vec<u8>,
+    cache_target_2: Vec<u8>,
+    purge_payload: Vec<u8>,
+    exec_payload: Vec<u8>,
+)
+    requires {
+        specs.every_proved_preceded_by_purge steps.old
+            × (cache_target_1 ≡ cache_target_2)
+    }
+    ensures { specs.every_proved_preceded_by_purge steps.new }
+{
+    steps.push(PlanStep {
+        kind_tag: TAG_PURGE_CACHE,
+        crate_id,
+        cache_target: cache_target_1,
+        payload: purge_payload,
+    });
+    steps.push(PlanStep {
+        kind_tag,
+        crate_id,
+        cache_target: cache_target_2,
+        payload: exec_payload,
+    });
+}
+
+#[total]
+pub fn push_proved_crate_steps(
+    steps: &mut Vec<PlanStep>,
+    cid: usize,
+    name: &[u8],
+    is_bin: bool,
+)
+    requires { specs.every_proved_preceded_by_purge steps.old }
+    ensures { specs.every_proved_preceded_by_purge steps.new }
+{
+    push_proved_pair(
+        steps,
+        cid,
+        TAG_CONTRACTS,
+        build_line(b"build/", name, b".contracts.cache"),
+        build_line(b"build/", name, b".contracts.cache"),
+        build_line(b"PURGE_CACHE build/", name, b".contracts.cache"),
+        build_line(b"EXEC rattle contracts --crate-name ", name, b" --untracked"),
+    );
+    push_proved_pair(
+        steps,
+        cid,
+        TAG_THEOREM,
+        build_line(b"build/", name, b".theorem.cache"),
+        build_line(b"build/", name, b".theorem.cache"),
+        build_line(b"PURGE_CACHE build/", name, b".theorem.cache"),
+        build_line(b"EXEC rattle theorem --crate-name ", name, b""),
+    );
+    if !is_bin {
+        push_proved_pair(
+            steps,
+            cid,
+            TAG_TYPING,
+            build_line(b"build/", name, b".typing.cache"),
+            build_line(b"build/", name, b".typing.cache"),
+            build_line(b"PURGE_CACHE build/", name, b".typing.cache"),
+            build_line(b"EXEC rattle typing --crate-name ", name, b""),
+        );
+    } else {
+        push_proved_pair(
+            steps,
+            cid,
+            TAG_VERDICT,
+            build_line(b"build/", name, b".verdict.cache"),
+            build_line(b"build/", name, b".verdict.cache"),
+            build_line(b"PURGE_CACHE build/", name, b".verdict.cache"),
+            build_line(b"EXEC rattle verdict --output build/", name, b""),
+        );
+    }
+}
+
+#[total]
+pub fn push_unproved_crate_steps(
+    steps: &mut Vec<PlanStep>,
+    cid: usize,
+    name: &[u8],
+    is_bin: bool,
+)
+    requires { specs.every_proved_preceded_by_purge steps.old }
+    ensures { specs.every_proved_preceded_by_purge steps.new }
+{
+    push_non_proved(
+        steps,
+        TAG_OBJECT,
+        cid,
+        build_line(b"EXEC rattle object --baseline --crate-name ", name, b""),
+    );
+    if is_bin {
+        push_non_proved(
+            steps,
+            TAG_LINK,
+            cid,
+            build_line(b"EXEC rattle link --output build/", name, b""),
+        );
+    }
+}
+
+#[total]
+pub fn emit_verified_plan(
+    crates: &[CrateInfo],
+    order: &[usize],
+    proved_mode: bool,
+) -> Vec<PlanStep>
+    ensures { specs.every_proved_preceded_by_purge result }
+{
+    let mut steps: Vec<PlanStep> = Vec::new();
+    let mut idx: usize = 0;
+    while idx < order.len() {
+        let cid = order[idx];
+        if cid < crates.len() {
+            let name = &crates[cid].name;
+            let is_bin = crates[cid].is_bin;
+            push_non_proved(
+                &mut steps,
+                TAG_INTERFACE,
+                cid,
+                build_line(b"EXEC rattle interface --crate-name ", name, b" --output build/out.rti"),
+            );
+            push_non_proved(
+                &mut steps,
+                TAG_BODIES,
+                cid,
+                build_line(b"EXEC rattle bodies --crate-name ", name, b" --output build/out.rtb"),
+            );
+            if proved_mode {
+                push_proved_crate_steps(&mut steps, cid, name, is_bin);
+            } else {
+                push_unproved_crate_steps(&mut steps, cid, name, is_bin);
+            }
+        }
+        idx += 1;
+    }
+    steps
+}
+
+// Invariant 5: Coil.lock Contract-Hash Continuity + .verdict.axioms + Plan-Bound Transcript
+#[total]
+pub fn check_contract_drift(crates: &[CrateInfo]) -> Result<(), PlanError>
+    ensures ok { result ≡ Ok tt → specs.no_contract_drift crates.now }
+{
+    let mut i: usize = 0;
+    while i < crates.len() {
+        let c = &crates[i];
+        if c.locked_contract_hash.len() > 0 && !bytes_eq(&c.contract_hash, &c.locked_contract_hash) {
+            return Err(PlanError::ContractDrift);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[total]
+pub fn check_verdict_axioms(
+    verdict_axioms: &[Vec<u8>],
+    allowed_axioms: &[Vec<u8>],
+) -> Result<(), PlanError>
+    ensures ok { result ≡ Ok tt → specs.axioms_allowed verdict_axioms.now allowed_axioms.now }
+{
+    let mut i: usize = 0;
+    while i < verdict_axioms.len() {
+        if !name_in_list(&verdict_axioms[i], allowed_axioms) {
+            return Err(PlanError::VerdictAxiomDisallowed);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// Bug 3 Fix: Bind execution transcript 1-to-1 to emitted plan (prevents silently dropped steps)
+#[total]
+pub fn verify_transcript(
+    plan: &[PlanStep],
+    records: &[TranscriptRecord],
+) -> Result<(), PlanError>
+    ensures ok { result ≡ Ok tt → specs.transcript_valid plan.now records.now }
+{
+    if records.len() != plan.len() {
+        return Err(PlanError::TranscriptViolation);
+    }
+    let mut i: usize = 0;
+    while i < plan.len() {
+        let p = &plan[i];
+        let r = &records[i];
+        if r.kind_tag != p.kind_tag || r.crate_id != p.crate_id || r.exit_code != 0 {
+            return Err(PlanError::TranscriptViolation);
+        }
+        let is_proved = p.kind_tag == TAG_CONTRACTS
+            || p.kind_tag == TAG_THEOREM
+            || p.kind_tag == TAG_TYPING
+            || p.kind_tag == TAG_VERDICT;
+        if is_proved && !r.cache_absent_before {
+            return Err(PlanError::TranscriptViolation);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// Bug 7 Fix: Linter helpers (whitespace-tolerant vacuous spec + paren/space pattern shadowing)
+#[total]
+pub fn is_ascii_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+#[total]
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10
+}
+
+#[total]
+pub fn is_ident_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+#[total]
+pub fn has_unqualified_upper_ident(line: &[u8], start: usize) -> bool {
+    let n = line.len();
+    if start >= n || !is_ascii_upper(line[start]) {
+        return false;
+    }
+    let mut end = start + 1;
+    let mut all_upper_or_us = true;
+    while end < n && is_ident_char(line[end]) {
+        if !is_ascii_upper(line[end]) && line[end] != 95 && !(line[end] >= 48 && line[end] <= 57) {
+            all_upper_or_us = false;
+        }
+        end += 1;
+    }
+    let has_dot = end < n && line[end] == 46;
+    all_upper_or_us && end > start + 1 && !has_dot
+}
+
+// Matches both space (`Some LIMIT`) and paren (`Some(LIMIT)`, `Ok(LIMIT)`, `Err(LIMIT)`)
+#[total]
+pub fn line_has_pattern_shadowing(line: &[u8]) -> bool {
+    let n = line.len();
+    let mut i: usize = 0;
+    while i < n {
+        if i + 5 < n
+            && line[i] == 83
+            && line[i + 1] == 111
+            && line[i + 2] == 109
+            && line[i + 3] == 101
+            && (line[i + 4] == 32 || line[i + 4] == 40)
+        {
+            if has_unqualified_upper_ident(line, i + 5) {
+                return true;
+            }
+        }
+        if i + 3 < n && line[i] == 79 && line[i + 1] == 107 && (line[i + 2] == 32 || line[i + 2] == 40) {
+            if has_unqualified_upper_ident(line, i + 3) {
+                return true;
+            }
+        }
+        if i + 4 < n
+            && line[i] == 69
+            && line[i + 1] == 114
+            && line[i + 2] == 114
+            && (line[i + 3] == 32 || line[i + 3] == 40)
+        {
+            if has_unqualified_upper_ident(line, i + 4) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+// Detects both `=<ws*>⊤` and `{<ws*>⊤<ws*>}` (UTF-8 ⊤ = 0xE2 0x8A 0xA4)
+#[total]
+pub fn is_top_at(line: &[u8], pos: usize) -> bool
+    ensures { result ≡ true → pos + 2 < length line.now }
+{
+    line.len() >= 3
+        && pos < line.len() - 2
+        && line[pos] == 226
+        && line[pos + 1] == 138
+        && line[pos + 2] == 164
+}
+
+#[total]
+pub fn line_has_vacuous_spec(line: &[u8]) -> bool {
+    let n = line.len();
+    let mut i: usize = 0;
+    while i < n {
+        if line[i] == 61 || line[i] == 123 {
+            let mut j = i + 1;
+            while j < n && is_ascii_ws(line[j]) {
+                j += 1;
+            }
+            if is_top_at(line, j) {
+                if line[i] == 61 {
+                    return true;
+                }
+                let mut k = j + 3;
+                while k < n && is_ascii_ws(line[k]) {
+                    k += 1;
+                }
+                if k < n && line[k] == 125 {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+// Cargo-Regret Law 6: Strict 40-char lowercase hex commit SHA validator (rejects floating branches/tags)
+#[total]
+pub fn is_hex_sha40(rev: &[u8]) -> bool {
+    if rev.len() != 40 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 40 {
+        let b = rev[i];
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102);
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Cargo-Regret Law 1: Reject any crate attempting to ship a build.rs hook (case-insensitive, any subdir)
+#[total]
+pub fn to_ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+#[total]
+pub fn is_forbidden_build_hook(path: &[u8]) -> bool {
+    let n = path.len();
+    if n < 8 {
+        return false;
+    }
+    let start = n - 8;
+    let boundary_ok = start == 0 || path[start - 1] == 47 || path[start - 1] == 92;
+    boundary_ok
+        && to_ascii_lower(path[start]) == 98
+        && to_ascii_lower(path[start + 1]) == 117
+        && to_ascii_lower(path[start + 2]) == 105
+        && to_ascii_lower(path[start + 3]) == 108
+        && to_ascii_lower(path[start + 4]) == 100
+        && path[start + 5] == 46
+        && to_ascii_lower(path[start + 6]) == 114
+        && to_ascii_lower(path[start + 7]) == 115
+}

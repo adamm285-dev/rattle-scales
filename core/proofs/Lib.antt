@@ -1,0 +1,283 @@
+-- Proof tactics and theorem proofs for Coil core/ (core/specs/Lib.antt, zero axioms)
+pub mod CoreProofs
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], length, refl, true, false, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr, ◌∷◌
+from native.List use get_elem?, take
+from Rattle.scales_core.crate.proofs.CoreProofs use
+    get_elem_lt, list_ext, append_nil, append_assoc, take_all, take_succ, len_snoc, get_snoc_lt, get_snoc_eq,
+    get_set_ne, get_set_eq, ep_push_non_proved, ep_push_pair
+from Rattle.scales_core.crate.needs use
+    bytes_eq-returns-goal,
+    is_safe_crate_name-returns-goal,
+    push_bytes-loop-i-init-goal,
+    push_bytes-loop-i-preserved-goal,
+    push_bytes-returns-goal,
+    check_contract_drift-returns-clause-ok-goal,
+    check_verdict_axioms-returns-clause-ok-goal,
+    verify_transcript-returns-clause-ok-goal,
+    check_trust_closure-loop-i-preserved-goal,
+    check_trust_closure-returns-clause-ok-goal,
+    push_non_proved-returns-goal,
+    push_proved_pair-returns-goal,
+    topo_sort_postorder-loop-i-preserved-goal,
+    topo_sort_postorder-loop-step-init-goal,
+    topo_sort_postorder-loop-cand-preserved-goal,
+    topo_sort_postorder-loop-step-preserved-goal,
+    topo_sort_postorder-returns-clause-ok-goal
+
+pub bytes_eq-returns {𝓁} : bytes_eq-returns-goal {𝓁}
+bytes_eq-returns known =
+    let h = list_ext known.args.a.now known.args.b.now grind_qf (λ k hk. known.loop-i.invariant.2 k grind_qf)
+    in grind_qf
+
+pub is_safe_crate_name-returns {𝓁} : is_safe_crate_name-returns-goal {𝓁}
+is_safe_crate_name-returns known =
+    (λ _. (known.loop-i.invariant.1,
+        (λ k b hk.
+            let hlt = get_elem_lt known.args.name.now k b hk
+            in known.loop-i.invariant.2 k b grind_qf hk)))
+
+pub push_bytes-loop-i-init {𝓁} : push_bytes-loop-i-init-goal {𝓁}
+push_bytes-loop-i-init known =
+    let hnil = append_nil known.args.dst.old
+    in grind_qf
+
+pub push_bytes-loop-i-preserved {𝓁} : push_bytes-loop-i-preserved-goal {𝓁}
+push_bytes-loop-i-preserved known =
+    let hts = take_succ known.args.src.now known.loop-i.i known.element-src.value known.element-src.is in
+    let hass = append_assoc known.args.dst.old (take known.loop-i.i known.args.src.now) (known.element-src.value ∷ []) in
+    grind_qf
+
+pub push_bytes-returns {𝓁} : push_bytes-returns-goal {𝓁}
+push_bytes-returns known =
+    let hta = take_all known.args.src.now
+    in grind_qf
+
+pub check_contract_drift-returns-clause-ok {𝓁} : check_contract_drift-returns-clause-ok-goal {𝓁}
+check_contract_drift-returns-clause-ok known =
+    λ _ i c hc hlen.
+        let hlt = get_elem_lt known.args.crates.now i c hc
+        in known.loop-i.invariant.1 i c grind_qf hc hlen
+
+pub check_verdict_axioms-returns-clause-ok {𝓁} : check_verdict_axioms-returns-clause-ok-goal {𝓁}
+check_verdict_axioms-returns-clause-ok known =
+    λ _ i ax hax.
+        let hlt = get_elem_lt known.args.verdict_axioms.now i ax hax
+        in known.loop-i.invariant.1 i ax grind_qf hax
+
+pub verify_transcript-returns-clause-ok {𝓁} : verify_transcript-returns-clause-ok-goal {𝓁}
+verify_transcript-returns-clause-ok known =
+    λ _. (known.loop-i.invariant.1,
+        (λ i p r hp hr.
+            let hlt = get_elem_lt known.args.plan.now i p hp
+            in known.loop-i.invariant.2 i p r grind_qf hp hr))
+
+pub check_trust_closure-loop-i-preserved {𝓁} : check_trust_closure-loop-i-preserved-goal {𝓁}
+check_trust_closure-loop-i-preserved known =
+    (grind_qf,
+        (λ k c hk hc.
+            let hcase = Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge k known.loop-i.i in
+            elim hcase [
+            | inl hlt ↦ known.loop-i.invariant.1 k c hlt hc
+            | inr hge ↦
+                let hax : (a : ℕ) → (ax : List ℕ) → get_elem? c.axioms a ≡ Some ax
+                    → Rattle.scales_core.specs.bytes_in_list ax known.args.allowed_axioms.now =
+                    λ a ax ha.
+                        let hlt_a = get_elem_lt c.axioms a ax ha in
+                        known.loop-a.invariant.2 a ax grind_qf grind_qf
+                in
+                (elim known.not-then-not-proved.branch [
+                | inl w ↦ inl grind_qf
+                | inr w ↦
+                    let hmem = w.name_in_list.ensures.value grind_qf in
+                    inr (hmem.0, grind_qf)
+                ], (λ hreq. grind_qf), hax)
+            ]))
+
+pub check_trust_closure-returns-clause-ok {𝓁} : check_trust_closure-returns-clause-ok-goal {𝓁}
+check_trust_closure-returns-clause-ok known =
+    λ _ i c hc.
+        let hlt = get_elem_lt known.args.crates.now i c hc
+        in known.loop-i.invariant.1 i c grind_qf hc
+
+pub push_non_proved-returns {𝓁} : push_non_proved-returns-goal {𝓁}
+push_non_proved-returns known =
+    let h = ep_push_non_proved known.args.steps.old
+        (record { kind_tag = known.args.kind_tag; crate_id = known.args.crate_id; cache_target = known.new.result; payload = known.args.payload; })
+        known.requires.0
+        known.requires.1
+    in
+    λ i s hs hpr.
+        let hr = h i s grind_qf hpr in
+        (hr.0, (λ prev hprev. hr.1 prev grind_qf))
+
+pub push_proved_pair-returns {𝓁} : push_proved_pair-returns-goal {𝓁}
+push_proved_pair-returns known =
+    let h = ep_push_pair known.args.steps.old
+        (record { kind_tag = 0; crate_id = known.args.crate_id; cache_target = known.args.cache_target_1; payload = known.args.purge_payload; })
+        (record { kind_tag = known.args.kind_tag; crate_id = known.args.crate_id; cache_target = known.args.cache_target_2; payload = known.args.exec_payload; })
+        known.requires.0
+        refl
+        refl
+        known.requires.1
+    in
+    λ i s hs hpr.
+        let hr = h i s grind_qf hpr in
+        (hr.0, (λ prev hprev. hr.1 prev grind_qf))
+
+pub topo_sort_postorder-loop-i-preserved {𝓁} : topo_sort_postorder-loop-i-preserved-goal {𝓁}
+topo_sort_postorder-loop-i-preserved known =
+    let hlen = len_snoc known.loop-i.placed false in
+    (grind_qf, grind_qf,
+        (λ k hk.
+            let hcase = Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge k known.loop-i.i in
+            elim hcase [
+            | inl hlt ↦
+                let hg = get_snoc_lt known.loop-i.placed false k grind_qf in
+                let hold = known.loop-i.invariant.2 k hlt in
+                grind_qf
+            | inr hge ↦
+                let heq = get_snoc_eq known.loop-i.placed false in
+                grind_qf
+            ]))
+
+pub topo_sort_postorder-loop-step-init {𝓁} : topo_sort_postorder-loop-step-init-goal {𝓁}
+topo_sort_postorder-loop-step-init known =
+    (grind_qf, grind_qf, grind_qf,
+        (λ k cid hk hget. grind_qf),
+        (λ i j ci cj hi hj hne h1 h2. grind_qf),
+        (λ cid hpl.
+            let hlt = get_elem_lt known.loop-i.placed cid true hpl in
+            let hf = known.loop-i.invariant.2 cid grind_qf in
+            grind_qf),
+        (λ pos cid hpos hget. grind_qf),
+        (λ c_pos cid c d_idx dep_id hpos h1 h2 h3. grind_qf))
+
+pub topo_sort_postorder-loop-cand-preserved {𝓁} : topo_sort_postorder-loop-cand-preserved-goal {𝓁}
+topo_sort_postorder-loop-cand-preserved known =
+    (grind_qf, grind_qf,
+        (λ hbest.
+            elim known.if-not-deref.branch [
+            | inl w1 ↦
+                elim w1.if-deps_ready.branch [
+                | inl w2 ↦
+                    elim w2.after-if-best_idx-n.branch [
+                    | inl w3 ↦
+                        (grind_qf,
+                            (λ c hc d_idx dep_id hdep.
+                                let hlt = get_elem_lt c.deps d_idx dep_id hdep in
+                                w1.loop-d.invariant.1 grind_qf d_idx dep_id grind_qf grind_qf))
+                    | inr w3 ↦
+                        let hold = known.loop-cand.invariant.2 grind_qf in
+                        (grind_qf, (λ c hc d_idx dep_id hdep. hold.1 c grind_qf d_idx dep_id hdep))
+                    ]
+                | inr w2 ↦
+                    let hold = known.loop-cand.invariant.2 grind_qf in
+                    (grind_qf, (λ c hc d_idx dep_id hdep. hold.1 c grind_qf d_idx dep_id hdep))
+                ]
+            | inr w1 ↦
+                let hold = known.loop-cand.invariant.2 grind_qf in
+                (grind_qf, (λ c hc d_idx dep_id hdep. hold.1 c grind_qf d_idx dep_id hdep))
+            ]))
+
+pub topo_sort_postorder-loop-step-preserved {𝓁} : topo_sort_postorder-loop-step-preserved-goal {𝓁}
+topo_sort_postorder-loop-step-preserved known =
+    let hlen_ord = len_snoc known.loop-step.order known.loop-cand.best_idx in
+    let hbest = known.loop-cand.invariant.2 grind_qf in
+    (grind_qf, grind_qf, grind_qf,
+        -- 3: cid < n
+        (λ k cid hk hget.
+            elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge k known.loop-step.step) [
+            | inl hlt ↦
+                let hg = get_snoc_lt known.loop-step.order known.loop-cand.best_idx k grind_qf in
+                known.loop-step.invariant.3 k cid hlt grind_qf
+            | inr hge ↦
+                let heq = get_snoc_eq known.loop-step.order known.loop-cand.best_idx in
+                let hset = get_set_eq known.loop-step.placed known.loop-cand.best_idx true grind_qf in
+                grind_qf
+            ]),
+        -- 4: distinct
+        (λ i j ci cj hi hj hne h1 h2.
+            elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge i known.loop-step.step) [
+            | inl hlt_i ↦
+                let hg1 = get_snoc_lt known.loop-step.order known.loop-cand.best_idx i grind_qf in
+                elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge j known.loop-step.step) [
+                | inl hlt_j ↦
+                    let hg2 = get_snoc_lt known.loop-step.order known.loop-cand.best_idx j grind_qf in
+                    known.loop-step.invariant.4 i j ci cj hlt_i hlt_j hne grind_qf grind_qf
+                | inr hge_j ↦
+                    let heq2 = get_snoc_eq known.loop-step.order known.loop-cand.best_idx in
+                    let hpl = known.loop-step.invariant.6 i ci hlt_i grind_qf in
+                    grind_qf
+                ]
+            | inr hge_i ↦
+                let heq1 = get_snoc_eq known.loop-step.order known.loop-cand.best_idx in
+                let hg2 = get_snoc_lt known.loop-step.order known.loop-cand.best_idx j grind_qf in
+                let hpl = known.loop-step.invariant.6 j cj grind_qf grind_qf in
+                grind_qf
+            ]),
+        -- 5: placed[cid] == true -> in order
+        (λ cid hpl.
+            elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge cid known.loop-cand.best_idx) [
+            | inl hlt ↦
+                let hset = get_set_ne known.loop-step.placed known.loop-cand.best_idx cid true grind_qf in
+                let hres = known.loop-step.invariant.5 cid grind_qf in
+                let hg = get_snoc_lt known.loop-step.order known.loop-cand.best_idx hres.0 grind_qf in
+                (hres.0, grind_qf, grind_qf)
+            | inr hge ↦
+                elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge known.loop-cand.best_idx cid) [
+                | inl hgt ↦
+                    let hset = get_set_ne known.loop-step.placed known.loop-cand.best_idx cid true grind_qf in
+                    let hres = known.loop-step.invariant.5 cid grind_qf in
+                    let hg = get_snoc_lt known.loop-step.order known.loop-cand.best_idx hres.0 grind_qf in
+                    (hres.0, grind_qf, grind_qf)
+                | inr hle ↦
+                    let heq = get_snoc_eq known.loop-step.order known.loop-cand.best_idx in
+                    (known.loop-step.step, grind_qf, grind_qf)
+                ]
+            ]),
+        -- 6: in order -> placed[cid] == true
+        (λ pos cid hpos hget.
+            elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge pos known.loop-step.step) [
+            | inl hlt ↦
+                let hg = get_snoc_lt known.loop-step.order known.loop-cand.best_idx pos grind_qf in
+                let hpl = known.loop-step.invariant.6 pos cid hlt grind_qf in
+                let hset = get_set_ne known.loop-step.placed known.loop-cand.best_idx cid true grind_qf in
+                grind_qf
+            | inr hge ↦
+                let heq = get_snoc_eq known.loop-step.order known.loop-cand.best_idx in
+                let hset = get_set_eq known.loop-step.placed known.loop-cand.best_idx true grind_qf in
+                grind_qf
+            ]),
+        -- 7: deps before c_pos
+        (λ c_pos cid c d_idx dep_id hpos hord hcr hdep.
+            elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge c_pos known.loop-step.step) [
+            | inl hlt ↦
+                let hg = get_snoc_lt known.loop-step.order known.loop-cand.best_idx c_pos grind_qf in
+                let hres = known.loop-step.invariant.7 c_pos cid c d_idx dep_id hlt grind_qf hcr hdep in
+                let hg_d = get_snoc_lt known.loop-step.order known.loop-cand.best_idx hres.0 grind_qf in
+                (hres.0, grind_qf, hres.2)
+            | inr hge ↦
+                let heq = get_snoc_eq known.loop-step.order known.loop-cand.best_idx in
+                let hd = hbest.1 c grind_qf d_idx dep_id hdep in
+                let hres = known.loop-step.invariant.5 dep_id hd.1 in
+                let hg_d = get_snoc_lt known.loop-step.order known.loop-cand.best_idx hres.0 grind_qf in
+                (hres.0, grind_qf, grind_qf)
+            ]))
+
+pub topo_sort_postorder-returns-clause-ok {𝓁} : topo_sort_postorder-returns-clause-ok-goal {𝓁}
+topo_sort_postorder-returns-clause-ok known =
+    λ ord hok.
+        (grind_qf,
+            (λ k cid hk hget.
+                let hcid = known.loop-step.invariant.3 k cid grind_qf grind_qf in
+                grind_qf),
+            (λ i j ci cj hi hj hne h1 h2. known.loop-step.invariant.4 i j ci cj grind_qf grind_qf hne grind_qf grind_qf),
+            (λ c_pos cid c d_idx dep_id hord hcr hdep.
+                let hlt = get_elem_lt ord c_pos cid hord in
+                let hres = known.loop-step.invariant.7 c_pos cid c d_idx dep_id grind_qf grind_qf hcr hdep in
+                (hres.0, grind_qf, hres.2)))

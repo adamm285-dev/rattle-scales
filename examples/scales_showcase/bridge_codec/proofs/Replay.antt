@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ThisTarget, List, Some, [], length, ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌∷◌
+from native.List use get_elem?
+mod Replay ⦃this_target : ThisTarget⦄ where
+
+from Rattle.bridge_codec.crate.needs use
+    check_and_mark_nonce-returns-then-nonce-nonce-goal,
+    check_and_mark_nonce-returns-goal
+
+pub len_snoc : {A : Type 0} → (xs : List A) → (x : A) → length (xs ++ (x ∷ [])) ≡ length xs + 1
+len_snoc [] _ = omega
+len_snoc (_ ∷ ys) x = omega (len_snoc ys x)
+
+pub get_snoc : {A : Type 0} → (xs : List A) → (x : A) → get_elem? (xs ++ (x ∷ [])) (length xs) ≡ Some x
+get_snoc [] x = λ _. Some x
+get_snoc (_ ∷ ys) x = get_snoc ys x
+
+pub check_and_mark_nonce-returns-then-nonce-nonce {𝓁} : check_and_mark_nonce-returns-then-nonce-nonce-goal {𝓁}
+check_and_mark_nonce-returns-then-nonce-nonce known =
+    ( (known.loop-i.i, grind, (known.element-value.value, grind, grind)),
+      (λ _. (known.loop-i.i, grind, (known.element-value.value, grind, grind))),
+      (λ h. absurd (grind h)) )
+
+pub check_and_mark_nonce-returns {𝓁} : check_and_mark_nonce-returns-goal {𝓁}
+check_and_mark_nonce-returns known =
+    ( (length known.args.set.old.entries,
+       grind (len_snoc known.args.set.old.entries (record {
+           src_chain = known.args.src_chain;
+           dst_chain = known.args.dst_chain;
+           app_id = known.args.app_id;
+           nonce = known.args.nonce
+       })),
+       (record {
+           src_chain = known.args.src_chain;
+           dst_chain = known.args.dst_chain;
+           app_id = known.args.app_id;
+           nonce = known.args.nonce
+       },
+       grind (get_snoc known.args.set.old.entries (record {
+           src_chain = known.args.src_chain;
+           dst_chain = known.args.dst_chain;
+           app_id = known.args.app_id;
+           nonce = known.args.nonce
+       })),
+       grind)),
+      (λ h. absurd (grind h)),
+      (λ _. λ j hj kj hget. known.loop-i.invariant.1 j (grind hj) kj hget) )

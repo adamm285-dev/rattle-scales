@@ -1,0 +1,221 @@
+-- Loop invariants & termination measures for core/src/lib.rt
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, eqb, false, length, true, ℕ, ⊤, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, take
+from Rattle.scales_core.crate.given use
+    bytes_eq-given,
+    bytes_lt-given,
+    is_safe_crate_name-given,
+    push_bytes-given,
+    check_unique_names-given,
+    topo_sort_postorder-given,
+    name_in_list-given,
+    check_trust_closure-given,
+    emit_verified_plan-given,
+    check_contract_drift-given,
+    check_verdict_axioms-given,
+    verify_transcript-given,
+    has_unqualified_upper_ident-given,
+    line_has_pattern_shadowing-given,
+    line_has_vacuous_spec-given,
+    is_hex_sha40-given
+from Rattle.scales_core.specs use
+    bytes_in_list,
+    is_safe_name_byte as spec_is_safe_name_byte,
+    is_safe_crate_name as spec_is_safe_crate_name,
+    is_proved_step_tag,
+    every_proved_preceded_by_purge
+
+abbrev pub bytes_eq {𝓁} : bytes_eq-given {𝓁, _}
+bytes_eq = record {
+    loop-i = λ now.
+        (now.i ≤ length now.a.now)
+        × (length now.a.now ≡ length now.b.now)
+        × ((k : ℕ) → k < now.i → get_elem? now.a.now k ≡ get_elem? now.b.now k);
+    loop-i-measure = λ now. length now.a - now.i
+}
+
+abbrev pub bytes_lt {𝓁} : bytes_lt-given {𝓁, _}
+bytes_lt = record {
+    loop-i = λ now. now.i ≤ now.limit;
+    loop-i-measure = λ now. now.limit - now.i
+}
+
+abbrev pub is_safe_crate_name {𝓁} : is_safe_crate_name-given {𝓁, _}
+is_safe_crate_name = record {
+    loop-i = λ now.
+        (now.i ≤ length now.name.now)
+        × (0 < length now.name.now)
+        × ((k : ℕ) → (b : ℕ) → k < now.i → get_elem? now.name.now k ≡ Some b
+            → spec_is_safe_name_byte b ≡ true);
+    loop-i-measure = λ now. length now.name - now.i
+}
+
+abbrev pub push_bytes {𝓁} : push_bytes-given {𝓁, _}
+push_bytes = record {
+    loop-i = λ now.
+        (now.i ≤ length now.src.now)
+        × (now.dst.old ≡ now.args.dst.old ++ take now.i now.src.now);
+    loop-i-measure = λ now. length now.src - now.i
+}
+
+abbrev pub check_unique_names {𝓁} : check_unique_names-given {𝓁, _}
+check_unique_names = record {
+    loop-i = λ now.
+        (now.i ≤ length now.crates.now)
+        × ((p q : ℕ) → (cp cq : _)
+            → p < now.i → q < length now.crates.now → p ≢ q
+            → get_elem? now.crates.now p ≡ Some cp → get_elem? now.crates.now q ≡ Some cq
+            → cp.name ≢ cq.name)
+        × ((p : ℕ) → (cp : _) → p < now.i → get_elem? now.crates.now p ≡ Some cp
+            → spec_is_safe_crate_name cp.name);
+    loop-i-measure = λ now. length now.crates - now.i;
+    loop-j = λ now.
+        (now.i < length now.crates.now)
+        × (now.i < now.j)
+        × (now.j ≤ length now.crates.now)
+        × ((q : ℕ) → (ci cq : _)
+            → now.i < q → q < now.j
+            → get_elem? now.crates.now now.i ≡ Some ci → get_elem? now.crates.now q ≡ Some cq
+            → ci.name ≢ cq.name);
+    loop-j-measure = λ now. length now.crates - now.j
+}
+
+abbrev pub topo_sort_postorder {𝓁} : topo_sort_postorder-given {𝓁, _}
+topo_sort_postorder = record {
+    loop-i = λ now.
+        (now.i ≤ now.n)
+        × (length now.placed ≡ now.i)
+        × ((k : ℕ) → k < now.i → get_elem? now.placed k ≡ Some false);
+    loop-i-measure = λ now. now.n - now.i;
+    loop-step = λ now.
+        (now.step ≤ now.n)
+        × (length now.order ≡ now.step)
+        × (length now.placed ≡ now.n)
+        × ((k cid : ℕ) → k < now.step → get_elem? now.order k ≡ Some cid → cid < now.n)
+        × ((i j ci cj : ℕ) → i < now.step → j < now.step → i ≢ j
+            → get_elem? now.order i ≡ Some ci → get_elem? now.order j ≡ Some cj → ci ≢ cj)
+        × ((cid : ℕ) → get_elem? now.placed cid ≡ Some true
+            → (pos : ℕ) × (pos < now.step) × (get_elem? now.order pos ≡ Some cid))
+        × ((pos cid : ℕ) → pos < now.step → get_elem? now.order pos ≡ Some cid
+            → get_elem? now.placed cid ≡ Some true)
+        × ((c_pos cid : ℕ) → (c : _) → (d_idx dep_id : ℕ)
+            → c_pos < now.step
+            → get_elem? now.order c_pos ≡ Some cid
+            → get_elem? now.crates.now cid ≡ Some c
+            → get_elem? c.deps d_idx ≡ Some dep_id
+            → (d_pos : ℕ) × (get_elem? now.order d_pos ≡ Some dep_id) × (d_pos < c_pos));
+    loop-step-measure = λ now. now.n - now.step;
+    loop-cand = λ now.
+        (now.cand ≤ now.n)
+        × (now.best_idx ≤ now.n)
+        × (now.best_idx < now.n →
+            (get_elem? now.placed now.best_idx ≡ Some false)
+            × ((c : _) → get_elem? now.crates.now now.best_idx ≡ Some c
+                → (d_idx dep_id : ℕ) → get_elem? c.deps d_idx ≡ Some dep_id
+                → (dep_id < now.n) × (get_elem? now.placed dep_id ≡ Some true)));
+    loop-cand-measure = λ now. now.n - now.cand;
+    loop-d = λ now.
+        (now.d ≤ length now.deps.now)
+        × (now.deps_ready ≡ true →
+            (k dep_id : ℕ) → k < now.d → get_elem? now.deps.now k ≡ Some dep_id
+            → (dep_id < now.n) × (get_elem? now.placed dep_id ≡ Some true));
+    loop-d-measure = λ now. length now.deps - now.d
+}
+
+abbrev pub name_in_list {𝓁} : name_in_list-given {𝓁, _}
+name_in_list = record {
+    loop-i = λ now. now.i ≤ length now.haystack.now;
+    loop-i-measure = λ now. length now.haystack - now.i
+}
+
+abbrev pub check_trust_closure {𝓁} : check_trust_closure-given {𝓁, _}
+check_trust_closure = record {
+    loop-i = λ now.
+        (now.i ≤ length now.crates.now)
+        × ((k : ℕ) → (c : _) → k < now.i → get_elem? now.crates.now k ≡ Some c
+            → ((c.proved ≡ true ⊎ bytes_in_list c.name now.allow_unproved.now)
+                × (now.require_e2e_proof ≡ true → c.foreign ≡ false)
+                × ((a : ℕ) → (ax : List ℕ) → get_elem? c.axioms a ≡ Some ax
+                    → bytes_in_list ax now.allowed_axioms.now)));
+    loop-i-measure = λ now. length now.crates - now.i;
+    loop-a = λ now.
+        (now.i < length now.crates.now)
+        × (now.a ≤ length now.c.now.axioms)
+        × ((k : ℕ) → (ax : List ℕ) → k < now.a → get_elem? now.c.now.axioms k ≡ Some ax
+            → bytes_in_list ax now.allowed_axioms.now);
+    loop-a-measure = λ now. length now.c.axioms - now.a
+}
+
+abbrev pub emit_verified_plan {𝓁} : emit_verified_plan-given {𝓁, _}
+emit_verified_plan = record {
+    loop-idx = λ now.
+        (now.idx ≤ length now.order.now)
+        × every_proved_preceded_by_purge now.steps;
+    loop-idx-measure = λ now. length now.order - now.idx
+}
+
+abbrev pub check_contract_drift {𝓁} : check_contract_drift-given {𝓁, _}
+check_contract_drift = record {
+    loop-i = λ now.
+        (now.i ≤ length now.crates.now)
+        × ((k : ℕ) → (c : _) → k < now.i → get_elem? now.crates.now k ≡ Some c
+            → 0 < length c.locked_contract_hash
+            → c.contract_hash ≡ c.locked_contract_hash);
+    loop-i-measure = λ now. length now.crates - now.i
+}
+
+abbrev pub check_verdict_axioms {𝓁} : check_verdict_axioms-given {𝓁, _}
+check_verdict_axioms = record {
+    loop-i = λ now.
+        (now.i ≤ length now.verdict_axioms.now)
+        × ((k : ℕ) → (ax : _) → k < now.i → get_elem? now.verdict_axioms.now k ≡ Some ax
+            → bytes_in_list ax now.allowed_axioms.now);
+    loop-i-measure = λ now. length now.verdict_axioms - now.i
+}
+
+abbrev pub verify_transcript {𝓁} : verify_transcript-given {𝓁, _}
+verify_transcript = record {
+    loop-i = λ now.
+        (now.i ≤ length now.plan.now)
+        × (length now.records.now ≡ length now.plan.now)
+        × ((k : ℕ) → (p : _) → (r : _) → k < now.i
+            → get_elem? now.plan.now k ≡ Some p
+            → get_elem? now.records.now k ≡ Some r
+            → (r.kind_tag ≡ p.kind_tag)
+                × (r.crate_id ≡ p.crate_id)
+                × (r.exit_code ≡ 0)
+                × (is_proved_step_tag p.kind_tag ≡ true → r.cache_absent_before ≡ true));
+    loop-i-measure = λ now. length now.plan - now.i
+}
+
+abbrev pub has_unqualified_upper_ident {𝓁} : has_unqualified_upper_ident-given {𝓁, _}
+has_unqualified_upper_ident = record {
+    loop-end = λ now. now.end ≤ now.n;
+    loop-end-measure = λ now. now.n - now.end
+}
+
+abbrev pub line_has_pattern_shadowing {𝓁} : line_has_pattern_shadowing-given {𝓁, _}
+line_has_pattern_shadowing = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub line_has_vacuous_spec {𝓁} : line_has_vacuous_spec-given {𝓁, _}
+line_has_vacuous_spec = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-j = λ now. now.j ≤ now.n;
+    loop-j-measure = λ now. now.n - now.j;
+    loop-k = λ now. now.k ≤ now.n;
+    loop-k-measure = λ now. now.n - now.k
+}
+
+abbrev pub is_hex_sha40 {𝓁} : is_hex_sha40-given {𝓁, _}
+is_hex_sha40 = record {
+    loop-i = λ now. now.i ≤ 40;
+    loop-i-measure = λ now. 40 - now.i
+}
