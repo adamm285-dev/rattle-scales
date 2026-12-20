@@ -21,7 +21,8 @@ from Rattle.scales_core.crate.given use
     has_unqualified_upper_ident-given,
     line_has_pattern_shadowing-given,
     line_has_vacuous_spec-given,
-    is_hex_sha40-given
+    is_hex_sha40-given,
+    is_forbidden_build_hook-given
 from Rattle.scales_core.specs use
     bytes_in_list,
     is_safe_name_byte as spec_is_safe_name_byte,
@@ -154,7 +155,8 @@ abbrev pub emit_verified_plan {𝓁} : emit_verified_plan-given {𝓁, _}
 emit_verified_plan = record {
     loop-idx = λ now.
         (now.idx ≤ length now.order.now)
-        × every_proved_preceded_by_purge now.steps;
+        × every_proved_preceded_by_purge now.steps
+        × (now.idx ≤ length now.steps);
     loop-idx-measure = λ now. length now.order - now.idx
 }
 
@@ -201,7 +203,9 @@ has_unqualified_upper_ident = record {
 abbrev pub line_has_pattern_shadowing {𝓁} : line_has_pattern_shadowing-given {𝓁, _}
 line_has_pattern_shadowing = record {
     loop-i = λ now. now.i ≤ now.n;
-    loop-i-measure = λ now. now.n - now.i
+    loop-i-measure = λ now. now.n - now.i;
+    loop-j = λ now. now.j ≤ now.n;
+    loop-j-measure = λ now. now.n - now.j
 }
 
 abbrev pub line_has_vacuous_spec {𝓁} : line_has_vacuous_spec-given {𝓁, _}
@@ -218,4 +222,10 @@ abbrev pub is_hex_sha40 {𝓁} : is_hex_sha40-given {𝓁, _}
 is_hex_sha40 = record {
     loop-i = λ now. now.i ≤ 40;
     loop-i-measure = λ now. 40 - now.i
+}
+
+abbrev pub is_forbidden_build_hook {𝓁} : is_forbidden_build_hook-given {𝓁, _}
+is_forbidden_build_hook = record {
+    loop-n = λ now. now.n ≤ length now.path.now;
+    loop-n-measure = λ now. now.n
 }

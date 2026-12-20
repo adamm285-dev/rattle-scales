@@ -1,4 +1,4 @@
--- Formal AnTT Specifications for Coil's 5 Proved Invariants (docs/BLUEPRINT.md §2)
+-- Formal AnTT Specifications for Scales's 5 Proved Invariants (docs/BLUEPRINT.md §2)
 -- Zero vacuous `= ⊤` stubs: every invariant is a concrete machine-checkable predicate.
 
 from Prim.Native.Nat use suc, zero
@@ -62,18 +62,30 @@ trust_closed crates require_e2e allowed_axioms allow_unproved =
             × ((a : ℕ) → (ax : List ℕ) → get_elem? c.axioms a ≡ Some ax
                 → bytes_in_list ax allowed_axioms))
 
+-- Every index in `order` is a valid index into `crates`
+abbrev pub order_in_bounds : List CrateInfo → List ℕ → Type 0
+order_in_bounds crates ord =
+    (k : ℕ) → (cid : ℕ) → k < length ord → get_elem? ord k ≡ Some cid → cid < length crates
+
+-- Exact ASCII bytes for "PURGE_CACHE "
+abbrev pub purge_prefix : List ℕ
+purge_prefix = 80 ∷ 85 ∷ 82 ∷ 71 ∷ 69 ∷ 95 ∷ 67 ∷ 65 ∷ 67 ∷ 72 ∷ 69 ∷ 32 ∷ []
+
 -- Invariant 4: Every Proved Step Immediately Preceded by Exact Matching PurgeCache (proofs.bzl:165)
+-- Also binds PlanStep.payload so stdout directives match the proved cache target and are non-empty.
 abbrev pub every_proved_preceded_by_purge : List PlanStep → Type 0
 every_proved_preceded_by_purge steps =
     (i : ℕ) → (s : PlanStep) → get_elem? steps i ≡ Some s
         → is_proved_step_tag s.kind_tag ≡ true
         → (0 < i)
+            × (0 < length s.payload)
             × ((prev : PlanStep) → get_elem? steps (i - 1) ≡ Some prev
                 → (prev.kind_tag ≡ 0)
                     × (prev.crate_id ≡ s.crate_id)
-                    × (prev.cache_target ≡ s.cache_target))
+                    × (prev.cache_target ≡ s.cache_target)
+                    × (prev.payload ≡ purge_prefix ++ s.cache_target))
 
--- Invariant 5: Coil.lock Contract-Hash Continuity & .verdict.axioms Allowlist
+-- Invariant 5: Scales.lock Contract-Hash Continuity & .verdict.axioms Allowlist
 abbrev pub no_contract_drift : List CrateInfo → Type 0
 no_contract_drift crates =
     (i : ℕ) → (c : CrateInfo) → get_elem? crates i ≡ Some c

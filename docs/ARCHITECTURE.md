@@ -10,26 +10,27 @@
 
 ```text
 +-------------------------------------------------------------------+
-|  User / Coding Agent CLI  (`Scales build|prove|audit ...`)          |
+|   User / Coding Agent CLI  (`scales build|prove|audit ...`)          |
 +---------------------------------+---------------------------------+
                                   |
                                   v
 +-------------------------------------------------------------------+
-|  Layer 2: runner/  (Thin Host Process Runner, ~150 lines)         |
-|  - Bridges Windows <-> WSL2                                       |
+|  Layer 2: runner/  (Thin Host Process Runner)                     |
+|  - Bridges Native Linux / Windows <-> WSL2 / Docker               |
 |  - Fetches pinned git sources into offline content-addressed store|
-|  - Pipes manifest + workspace state -> core/ via stdin/files      |
+|  - Pipes bounded workspace state -> core/ via framed stdin        |
 |  - Executes exact command plan emitted by core/ (`rattle`, `git`) |
+|  - Sends execution transcript back to core/ (`verify-transcript`) |
 +----------------+---------------------------------+----------------+
                  | JSON / plain plan               | raw logs + .verdict.axioms
                  v                                 v
 +---------------------------------+  +------------------------------+
 |  Layer 1: core/                 |  |  Layer 3: sdcs_ext/          |
 |  Pure #[total] Rattle + AnTT    |  |  - Gate-D Proof Distiller    |
-|  - Rattle.toml parser           |  |    (--agent / --json output) |
-|  - Proved-acyclic dep DAG       |  |  - SDCS_Red Spec Auditor     |
-|  - Deterministic topo order     |  |    (spec-vs-intent & contract|
-|  - Stale .cache invalidator     |  |     weakening checks)        |
+|  - Scales.toml/lock wire parser |  |    (--distill-log / --json)  |
+|  - Proved-acyclic dep DAG       |  |  - Layer B Mutator (--mutate)|
+|  - Deterministic topo order     |  |  - SDCS_Red Cold-Audit Packet|
+|  - Stale .cache invalidator     |  |    (spec-vs-intent & drift)  |
 |  - .verdict.axioms allowlist    |  |                              |
 +---------------------------------+  +------------------------------+
 ```
@@ -46,21 +47,23 @@ Every major soundness trap listed in `rattle/docs/THREAT_MODEL.md` maps directly
 | Misleading contracts (e.g., `Some LIMIT` binding a variable) compile silently | `sdcs_ext/` runs static pattern checks plus cold adversarial `SDCS_Red` spec audits |
 | Supply-chain / untrusted third-party binaries | Zero prebuilt third-party compiler binaries; compiler built from audited official source and run offline afterward |
 
-## Planned Manifest Schema (`Rattle.toml` + `Rattle.lock`)
-
-Exact CLI flags and `.rti` / `.verdict.axioms` layouts will be finalized right after Phase 1 builds two standalone crates manually against our bootstrapped `build/rattle` binary.
+## Manifest Schema (`Scales.toml` + `Scales.lock`)
 
 ```toml
 [package]
-name = "example-app"
+name = "example_app"
 version = "0.1.0"
-rattle_abi = "2026-12"
+kind = "bin"
+root = "src/main.rt"
+target = "x86_64-linux"
 
 [verification]
-require_total = true
+proved = true
+require_e2e_proof = true
 allowed_axioms = []
+allow_unproved = []
 purge_stale_cache = true
 
 [dependencies]
-# Pinned strictly by git URL + immutable commit SHA + content hash in Rattle.lock
+# Pinned strictly by https:// git URL + immutable 40-char commit SHA + tree_hash in Scales.lock
 ```

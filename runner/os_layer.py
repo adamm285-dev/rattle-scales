@@ -10,11 +10,16 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Callable
 
 APP_NAME = "scales"
 DEFAULT_WSL_DISTRO = "rattle-ubuntu"
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 SAFE_CRATE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+CACHE_MARKER = ".scales_cache_dir"
+SAFE_CACHE_DIR_NAMES = frozenset({"cache", ".scales", "scales-cache"})
+HASH_CHUNK_BYTES = 65536
+MAX_TREE_FILE_BYTES = 64 * 1024 * 1024
 
 
 def detect_backend(
@@ -44,16 +49,35 @@ def get_cache_dir() -> Path:
     return home / "cache"
 
 
+def ensure_cache_dir(cache_dir: Path | None = None) -> Path:
+    target = cache_dir or get_cache_dir()
+    target.mkdir(parents=True, exist_ok=True)
+    marker = target / CACHE_MARKER
+    if not marker.exists():
+        marker.write_text("scales-cache\n", encoding="utf-8")
+    return target
+
+
 def cache_gc(cache_dir: Path | None = None) -> int:
     target = cache_dir or get_cache_dir()
     if target.is_symlink():
         raise ValueError(f"{APP_NAME}: refusing cache_gc on symlink: {target}")
-    if len(target.resolve().parts) <= 2:
+    resolved = target.resolve()
+    if len(resolved.parts) <= 2:
         raise ValueError(f"{APP_NAME}: refusing cache_gc on shallow/root path: {target}")
+    if resolved == Path.home().resolve():
+        raise ValueError(f"{APP_NAME}: refusing cache_gc on home directory: {target}")
     if not target.exists():
         return 0
+    has_marker = (target / CACHE_MARKER).is_file()
+    if not has_marker and resolved.name not in SAFE_CACHE_DIR_NAMES:
+        raise ValueError(
+            f"{APP_NAME}: refusing cache_gc on unmarked non-cache directory (missing {CACHE_MARKER}): {target}"
+        )
     removed = 0
     for child in list(target.iterdir()):
+        if child.name == CACHE_MARKER:
+            continue
         if child.is_dir() and not child.is_symlink():
             shutil.rmtree(child)
         else:
@@ -63,18 +87,31 @@ def cache_gc(cache_dir: Path | None = None) -> int:
 
 
 def hash_tree(root: Path) -> str:
-    """Deterministic SHA-256 over regular non-symlink files, excluding .git/."""
+    """Injective, streaming SHA-256 over regular files and symlink entries (length-framed, excluding .git/)."""
     h = hashlib.sha256()
-    files: list[Path] = []
+    entries: list[tuple[str, Path]] = []
     for p in root.rglob("*"):
-        if ".git" in p.relative_to(root).parts:
+        rel_path = p.relative_to(root)
+        if ".git" in rel_path.parts:
             continue
-        if p.is_symlink() or not p.is_file():
+        if p.is_symlink() or p.is_file():
+            entries.append((rel_path.as_posix(), p))
+    for rel_str, p in sorted(entries, key=lambda item: item[0]):
+        rel_bytes = rel_str.encode("utf-8")
+        if p.is_symlink():
+            link_target = os.readlink(p).encode("utf-8")
+            h.update(f"L:{len(rel_bytes)}:".encode("ascii") + rel_bytes)
+            h.update(f":{len(link_target)}:".encode("ascii") + link_target + b"\n")
             continue
-        files.append(p)
-    for p in sorted(files):
-        rel = p.relative_to(root).as_posix().encode("utf-8")
-        h.update(rel + b"\0" + p.read_bytes() + b"\0")
+        size = p.stat().st_size
+        if size > MAX_TREE_FILE_BYTES:
+            raise ValueError(f"{APP_NAME}: file exceeds max tree hash size ({size} > {MAX_TREE_FILE_BYTES}): {rel_str}")
+        h.update(f"F:{len(rel_bytes)}:".encode("ascii") + rel_bytes)
+        h.update(f":{size}:".encode("ascii"))
+        with p.open("rb") as fh:
+            while chunk := fh.read(HASH_CHUNK_BYTES):
+                h.update(chunk)
+        h.update(b"\n")
     return h.hexdigest()
 
 
@@ -99,7 +136,7 @@ def fetch_git_rev(
     store_dir: Path,
     expected_tree_hash: str | None = None,
     allow_local: bool = False,
-    run_fn=None,
+    run_fn: Callable[..., int] | None = None,
 ) -> Path:
     """Hardened atomic fetch: https-only, git hooks/fsmonitor disabled, sibling tmpdir -> atomic rename."""
     validate_git_url(url, allow_local=allow_local)
@@ -107,8 +144,18 @@ def fetch_git_rev(
         raise ValueError(f"{APP_NAME}: floating branch/tag rejected; rev must be 40-char lowercase hex SHA: {rev!r}")
     dest = store_dir / rev
     if dest.exists():
-        if expected_tree_hash and hash_tree(dest) != expected_tree_hash:
-            raise RuntimeError(f"{APP_NAME}: cached tree_hash mismatch for {rev}")
+        if expected_tree_hash:
+            if hash_tree(dest) != expected_tree_hash:
+                raise RuntimeError(f"{APP_NAME}: cached tree_hash mismatch for {rev}")
+        elif run_fn is None and (dest / ".git").exists():
+            proc = subprocess.run(
+                ["git", "-C", str(dest), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0 or proc.stdout.strip() != rev:
+                raise RuntimeError(f"{APP_NAME}: cached checkout HEAD mismatch for {rev}")
         return dest
 
     store_dir.mkdir(parents=True, exist_ok=True)
@@ -144,13 +191,18 @@ def fetch_git_rev(
         raise
 
 
-def scaffold_new_crate(name: str, root_dir: Path, is_bin: bool = False) -> Path:
+def scaffold_new_crate(name: str, root_dir: Path, is_bin: bool = False, force: bool = False) -> Path:
     """Scaffold a guaranteed-proving starter crate with Scales.toml, src/, specs/, proofs/, and SKILL.md."""
     if not SAFE_CRATE_RE.match(name):
         raise ValueError(f"{APP_NAME}: invalid crate name: {name!r}")
     crate_dir = root_dir / name
     if crate_dir.is_symlink():
         raise ValueError(f"{APP_NAME}: refusing to scaffold into symlink: {crate_dir}")
+    if crate_dir.exists() and not force:
+        if any(crate_dir.iterdir()):
+            raise FileExistsError(
+                f"{APP_NAME}: target crate directory already exists and is non-empty: {crate_dir} (pass --force to overwrite)"
+            )
     (crate_dir / "src").mkdir(parents=True, exist_ok=True)
     (crate_dir / "specs").mkdir(parents=True, exist_ok=True)
     (crate_dir / "proofs").mkdir(parents=True, exist_ok=True)

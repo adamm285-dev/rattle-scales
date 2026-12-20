@@ -140,10 +140,12 @@ pub fn check_and_mark_nonce(
     app_id: u64,
     nonce: u64,
 ) -> bool
+    requires { src_chain ≢ dst_chain }
     ensures {
         (specs.has_key set.new.entries src_chain dst_chain app_id nonce)
             × (result ≡ false → specs.has_key set.old.entries src_chain dst_chain app_id nonce)
             × (result ≡ true → specs.no_key set.old.entries src_chain dst_chain app_id nonce)
+            × (specs.preserves_history set.old.entries set.new.entries)
     }
 {
     let mut i: usize = 0;

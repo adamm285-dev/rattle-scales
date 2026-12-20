@@ -1,4 +1,4 @@
--- Proof tactics and theorem proofs for Coil core/ (core/specs/Lib.antt, zero axioms)
+-- Proof tactics and theorem proofs for Scales core/ (core/specs/Lib.antt, zero axioms)
 pub mod CoreProofs
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
@@ -7,6 +7,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], length, refl, true, false, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌, inl, inr, ◌∷◌
 from native.List use get_elem?, take
+from Rattle.scales_core.types use PlanStep
 from Rattle.scales_core.crate.proofs.CoreProofs use
     get_elem_lt, list_ext, append_nil, append_assoc, take_all, take_succ, len_snoc, get_snoc_lt, get_snoc_eq,
     get_set_ne, get_set_eq, ep_push_non_proved, ep_push_pair
@@ -106,28 +107,25 @@ check_trust_closure-returns-clause-ok known =
 
 pub push_non_proved-returns {𝓁} : push_non_proved-returns-goal {𝓁}
 push_non_proved-returns known =
-    let h = ep_push_non_proved known.args.steps.old
-        (record { kind_tag = known.args.kind_tag; crate_id = known.args.crate_id; cache_target = known.new.result; payload = known.args.payload; })
-        known.requires.0
-        known.requires.1
-    in
-    λ i s hs hpr.
-        let hr = h i s grind_qf hpr in
-        (hr.0, (λ prev hprev. hr.1 prev grind_qf))
+    let s : PlanStep = record { kind_tag = known.args.kind_tag; crate_id = known.args.crate_id; cache_target = known.new.result; payload = known.args.payload; } in
+    let h = ep_push_non_proved known.args.steps.old s known.requires.0 known.requires.1 in
+    let hlen = len_snoc known.args.steps.old s in
+    ((λ i x hx hpr.
+        let hr = h i x grind_qf hpr in
+        (hr.0, hr.1, (λ prev hprev. hr.2 prev grind_qf))),
+     grind_qf)
 
 pub push_proved_pair-returns {𝓁} : push_proved_pair-returns-goal {𝓁}
 push_proved_pair-returns known =
-    let h = ep_push_pair known.args.steps.old
-        (record { kind_tag = 0; crate_id = known.args.crate_id; cache_target = known.args.cache_target_1; payload = known.args.purge_payload; })
-        (record { kind_tag = known.args.kind_tag; crate_id = known.args.crate_id; cache_target = known.args.cache_target_2; payload = known.args.exec_payload; })
-        known.requires.0
-        refl
-        refl
-        known.requires.1
-    in
-    λ i s hs hpr.
-        let hr = h i s grind_qf hpr in
-        (hr.0, (λ prev hprev. hr.1 prev grind_qf))
+    let p : PlanStep = record { kind_tag = 0; crate_id = known.args.crate_id; cache_target = known.args.cache_target_1; payload = known.args.purge_payload; } in
+    let s : PlanStep = record { kind_tag = known.args.kind_tag; crate_id = known.args.crate_id; cache_target = known.args.cache_target_2; payload = known.args.exec_payload; } in
+    let h = ep_push_pair known.args.steps.old p s known.requires.0 refl refl known.requires.1 grind_qf known.requires.3 in
+    let hlen1 = len_snoc known.args.steps.old p in
+    let hlen2 = len_snoc (known.args.steps.old ++ (p ∷ [])) s in
+    ((λ i x hx hpr.
+        let hr = h i x grind_qf hpr in
+        (hr.0, hr.1, (λ prev hprev. hr.2 prev grind_qf))),
+     grind_qf)
 
 pub topo_sort_postorder-loop-i-preserved {𝓁} : topo_sort_postorder-loop-i-preserved-goal {𝓁}
 topo_sort_postorder-loop-i-preserved known =

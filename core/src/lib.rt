@@ -1,6 +1,6 @@
 #![targets("x86_64-linux")]
 
-// Coil Verified Planner Core (Zero-FFI Pure #[total] Rattle + AnTT)
+// Scales Verified Planner Core (Zero-FFI Pure #[total] Rattle + AnTT)
 // Owns all parsing, DAG resolution, trust closure, command emission,
 // lockfile contract-hash drift detection, transcript verification,
 // tree formatting, and pattern-shadowing / vacuous-spec linting.
@@ -267,14 +267,57 @@ pub fn check_trust_closure(
     Ok(())
 }
 
-// Invariant 4 (Bug 2 Fix): Every Proved Step Immediately Preceded by Exact Matching PurgeCache
+// Invariant 4: Every Proved Step Immediately Preceded by Exact Matching PurgeCache
+#[total]
+pub fn build_purge_line(cache_target: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.purge_prefix ++ cache_target.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, b"PURGE_CACHE ");
+    push_bytes(&mut out, cache_target);
+    out
+}
+
+#[total]
+pub fn build_cmd5(a: &[u8], b: &[u8], c: &[u8], d: &[u8], e: &[u8]) -> Vec<u8>
+    requires { 0 < length a.now }
+    ensures { 0 < length result }
+{
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, a);
+    push_bytes(&mut out, b);
+    push_bytes(&mut out, c);
+    push_bytes(&mut out, d);
+    push_bytes(&mut out, e);
+    out
+}
+
+#[total]
+pub fn build_cmd7(a: &[u8], b: &[u8], c: &[u8], d: &[u8], e: &[u8], f: &[u8], g: &[u8]) -> Vec<u8>
+    requires { 0 < length a.now }
+    ensures { 0 < length result }
+{
+    let mut out: Vec<u8> = Vec::new();
+    push_bytes(&mut out, a);
+    push_bytes(&mut out, b);
+    push_bytes(&mut out, c);
+    push_bytes(&mut out, d);
+    push_bytes(&mut out, e);
+    push_bytes(&mut out, f);
+    push_bytes(&mut out, g);
+    out
+}
+
 #[total]
 pub fn push_non_proved(steps: &mut Vec<PlanStep>, kind_tag: u64, crate_id: usize, payload: Vec<u8>)
     requires {
         specs.every_proved_preceded_by_purge steps.old
             × (specs.is_proved_step_tag kind_tag ≡ false)
     }
-    ensures { specs.every_proved_preceded_by_purge steps.new }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.new ≡ length steps.old + 1)
+    }
 {
     steps.push(PlanStep {
         kind_tag,
@@ -297,8 +340,13 @@ pub fn push_proved_pair(
     requires {
         specs.every_proved_preceded_by_purge steps.old
             × (cache_target_1 ≡ cache_target_2)
+            × (purge_payload ≡ specs.purge_prefix ++ cache_target_1)
+            × (0 < length exec_payload)
     }
-    ensures { specs.every_proved_preceded_by_purge steps.new }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.new ≡ length steps.old + 2)
+    }
 {
     steps.push(PlanStep {
         kind_tag: TAG_PURGE_CACHE,
@@ -319,48 +367,96 @@ pub fn push_proved_crate_steps(
     steps: &mut Vec<PlanStep>,
     cid: usize,
     name: &[u8],
+    root: &[u8],
     is_bin: bool,
 )
     requires { specs.every_proved_preceded_by_purge steps.old }
-    ensures { specs.every_proved_preceded_by_purge steps.new }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.old ≤ length steps.new)
+    }
 {
+    let c_cache_1 = build_line(b"build/", name, b".contracts.cache");
+    let c_cache_2 = build_line(b"build/", name, b".contracts.cache");
+    let c_purge = build_purge_line(&c_cache_1);
     push_proved_pair(
         steps,
         cid,
         TAG_CONTRACTS,
-        build_line(b"build/", name, b".contracts.cache"),
-        build_line(b"build/", name, b".contracts.cache"),
-        build_line(b"PURGE_CACHE build/", name, b".contracts.cache"),
-        build_line(b"EXEC rattle contracts --crate-name ", name, b" --untracked"),
+        c_cache_1,
+        c_cache_2,
+        c_purge,
+        build_cmd7(
+            b"EXEC rattle contracts --crate-name ",
+            name,
+            b" --untracked --output build/",
+            name,
+            b".contracts ",
+            root,
+            b"",
+        ),
     );
+    let t_cache_1 = build_line(b"build/", name, b".theorem.cache");
+    let t_cache_2 = build_line(b"build/", name, b".theorem.cache");
+    let t_purge = build_purge_line(&t_cache_1);
     push_proved_pair(
         steps,
         cid,
         TAG_THEOREM,
-        build_line(b"build/", name, b".theorem.cache"),
-        build_line(b"build/", name, b".theorem.cache"),
-        build_line(b"PURGE_CACHE build/", name, b".theorem.cache"),
-        build_line(b"EXEC rattle theorem --crate-name ", name, b""),
+        t_cache_1,
+        t_cache_2,
+        t_purge,
+        build_cmd7(
+            b"EXEC rattle theorem --crate-name ",
+            name,
+            b" --contracts build/",
+            name,
+            b".contracts --output build/",
+            name,
+            build_line(b".theorem ", root, b"").as_slice(),
+        ),
     );
     if !is_bin {
+        let y_cache_1 = build_line(b"build/", name, b".typing.cache");
+        let y_cache_2 = build_line(b"build/", name, b".typing.cache");
+        let y_purge = build_purge_line(&y_cache_1);
         push_proved_pair(
             steps,
             cid,
             TAG_TYPING,
-            build_line(b"build/", name, b".typing.cache"),
-            build_line(b"build/", name, b".typing.cache"),
-            build_line(b"PURGE_CACHE build/", name, b".typing.cache"),
-            build_line(b"EXEC rattle typing --crate-name ", name, b""),
+            y_cache_1,
+            y_cache_2,
+            y_purge,
+            build_cmd7(
+                b"EXEC rattle typing --crate-name ",
+                name,
+                b" --contracts build/",
+                name,
+                b".contracts build/",
+                name,
+                build_line(b".theorem --output build/", name, b".typing").as_slice(),
+            ),
         );
     } else {
+        let v_cache_1 = build_line(b"build/", name, b".cache");
+        let v_cache_2 = build_line(b"build/", name, b".cache");
+        let v_purge = build_purge_line(&v_cache_1);
         push_proved_pair(
             steps,
             cid,
             TAG_VERDICT,
-            build_line(b"build/", name, b".verdict.cache"),
-            build_line(b"build/", name, b".verdict.cache"),
-            build_line(b"PURGE_CACHE build/", name, b".verdict.cache"),
-            build_line(b"EXEC rattle verdict --output build/", name, b""),
+            v_cache_1,
+            v_cache_2,
+            v_purge,
+            build_cmd7(
+                b"EXEC rattle verdict --crate-name ",
+                name,
+                b" --bodies build/",
+                name,
+                b".rtb build/",
+                name,
+                build_line(b".theorem --output build/", name, b"").as_slice(),
+            ),
         );
     }
 }
@@ -373,20 +469,39 @@ pub fn push_unproved_crate_steps(
     is_bin: bool,
 )
     requires { specs.every_proved_preceded_by_purge steps.old }
-    ensures { specs.every_proved_preceded_by_purge steps.new }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.old ≤ length steps.new)
+    }
 {
     push_non_proved(
         steps,
         TAG_OBJECT,
         cid,
-        build_line(b"EXEC rattle object --baseline --crate-name ", name, b""),
+        build_cmd7(
+            b"EXEC rattle object --baseline --crate-name ",
+            name,
+            b" --output build/",
+            name,
+            b".rto build/",
+            name,
+            b".rtb",
+        ),
     );
     if is_bin {
         push_non_proved(
             steps,
             TAG_LINK,
             cid,
-            build_line(b"EXEC rattle link --output build/", name, b""),
+            build_cmd7(
+                b"EXEC rattle link --crate-name ",
+                name,
+                b" --output build/",
+                name,
+                b" build/",
+                name,
+                b".rto",
+            ),
         );
     }
 }
@@ -397,39 +512,63 @@ pub fn emit_verified_plan(
     order: &[usize],
     proved_mode: bool,
 ) -> Vec<PlanStep>
-    ensures { specs.every_proved_preceded_by_purge result }
+    requires { specs.order_in_bounds crates.now order.now }
+    ensures {
+        specs.every_proved_preceded_by_purge result
+            × (length order.now ≤ length result)
+    }
 {
     let mut steps: Vec<PlanStep> = Vec::new();
     let mut idx: usize = 0;
     while idx < order.len() {
         let cid = order[idx];
-        if cid < crates.len() {
-            let name = &crates[cid].name;
-            let is_bin = crates[cid].is_bin;
-            push_non_proved(
-                &mut steps,
-                TAG_INTERFACE,
-                cid,
-                build_line(b"EXEC rattle interface --crate-name ", name, b" --output build/out.rti"),
-            );
-            push_non_proved(
-                &mut steps,
-                TAG_BODIES,
-                cid,
-                build_line(b"EXEC rattle bodies --crate-name ", name, b" --output build/out.rtb"),
-            );
-            if proved_mode {
-                push_proved_crate_steps(&mut steps, cid, name, is_bin);
-            } else {
-                push_unproved_crate_steps(&mut steps, cid, name, is_bin);
-            }
+        let name = &crates[cid].name;
+        let is_bin = crates[cid].is_bin;
+        let default_root: &[u8] = if is_bin { b"src/main.rt" } else { b"src/lib.rt" };
+        let root: &[u8] = if crates[cid].root_path.len() > 0 {
+            crates[cid].root_path.as_slice()
+        } else {
+            default_root
+        };
+        push_non_proved(
+            &mut steps,
+            TAG_INTERFACE,
+            cid,
+            build_cmd7(
+                b"EXEC rattle interface --crate-name ",
+                name,
+                b" --codegen-output build/",
+                name,
+                b".rtc --output build/",
+                name,
+                build_line(b".rti ", root, b"").as_slice(),
+            ),
+        );
+        push_non_proved(
+            &mut steps,
+            TAG_BODIES,
+            cid,
+            build_cmd7(
+                b"EXEC rattle bodies --crate-name ",
+                name,
+                b" --export-output build/",
+                name,
+                b".rtg --output build/",
+                name,
+                build_line(b".rtb ", root, b"").as_slice(),
+            ),
+        );
+        if proved_mode {
+            push_proved_crate_steps(&mut steps, cid, name, root, is_bin);
+        } else {
+            push_unproved_crate_steps(&mut steps, cid, name, is_bin);
         }
         idx += 1;
     }
     steps
 }
 
-// Invariant 5: Coil.lock Contract-Hash Continuity + .verdict.axioms + Plan-Bound Transcript
+// Invariant 5: Scales.lock Contract-Hash Continuity + .verdict.axioms + Plan-Bound Transcript
 #[total]
 pub fn check_contract_drift(crates: &[CrateInfo]) -> Result<(), PlanError>
     ensures ok { result ≡ Ok tt → specs.no_contract_drift crates.now }
@@ -526,36 +665,49 @@ pub fn has_unqualified_upper_ident(line: &[u8], start: usize) -> bool {
     all_upper_or_us && end > start + 1 && !has_dot
 }
 
-// Matches both space (`Some LIMIT`) and paren (`Some(LIMIT)`, `Ok(LIMIT)`, `Err(LIMIT)`)
+// Matches both space (`Some LIMIT`, `Some  LIMIT`) and paren (`Some(LIMIT)`, `Some( LIMIT )`, `Ok(LIMIT)`, `Err(LIMIT)`)
+// Requires left word boundary so identifiers like `isOk` or `mySome` do not false-positive.
 #[total]
 pub fn line_has_pattern_shadowing(line: &[u8]) -> bool {
     let n = line.len();
     let mut i: usize = 0;
     while i < n {
-        if i + 5 < n
-            && line[i] == 83
-            && line[i + 1] == 111
-            && line[i + 2] == 109
-            && line[i + 3] == 101
-            && (line[i + 4] == 32 || line[i + 4] == 40)
-        {
-            if has_unqualified_upper_ident(line, i + 5) {
-                return true;
+        let left_ok = i == 0 || !is_ident_char(line[i - 1]);
+        if left_ok {
+            let mut kw_end: usize = 0;
+            if i + 4 < n
+                && line[i] == 83
+                && line[i + 1] == 111
+                && line[i + 2] == 109
+                && line[i + 3] == 101
+                && (is_ascii_ws(line[i + 4]) || line[i + 4] == 40)
+            {
+                kw_end = i + 4;
+            } else if i + 2 < n
+                && line[i] == 79
+                && line[i + 1] == 107
+                && (is_ascii_ws(line[i + 2]) || line[i + 2] == 40)
+            {
+                kw_end = i + 2;
+            } else if i + 3 < n
+                && line[i] == 69
+                && line[i + 1] == 114
+                && line[i + 2] == 114
+                && (is_ascii_ws(line[i + 3]) || line[i + 3] == 40)
+            {
+                kw_end = i + 3;
             }
-        }
-        if i + 3 < n && line[i] == 79 && line[i + 1] == 107 && (line[i + 2] == 32 || line[i + 2] == 40) {
-            if has_unqualified_upper_ident(line, i + 3) {
-                return true;
-            }
-        }
-        if i + 4 < n
-            && line[i] == 69
-            && line[i + 1] == 114
-            && line[i + 2] == 114
-            && (line[i + 3] == 32 || line[i + 3] == 40)
-        {
-            if has_unqualified_upper_ident(line, i + 4) {
-                return true;
+            if kw_end > 0 {
+                let mut j = kw_end;
+                if j < n && line[j] == 40 {
+                    j += 1;
+                }
+                while j < n && is_ascii_ws(line[j]) {
+                    j += 1;
+                }
+                if has_unqualified_upper_ident(line, j) {
+                    return true;
+                }
             }
         }
         i += 1;
@@ -566,7 +718,9 @@ pub fn line_has_pattern_shadowing(line: &[u8]) -> bool {
 // Detects both `=<ws*>⊤` and `{<ws*>⊤<ws*>}` (UTF-8 ⊤ = 0xE2 0x8A 0xA4)
 #[total]
 pub fn is_top_at(line: &[u8], pos: usize) -> bool
-    ensures { result ≡ true → pos + 2 < length line.now }
+    ensures {
+        result ≡ true → (pos + 2 < length line.now)
+    }
 {
     line.len() >= 3
         && pos < line.len() - 2
@@ -629,7 +783,10 @@ pub fn to_ascii_lower(b: u8) -> u8 {
 
 #[total]
 pub fn is_forbidden_build_hook(path: &[u8]) -> bool {
-    let n = path.len();
+    let mut n = path.len();
+    while n > 0 && (is_ascii_ws(path[n - 1]) || path[n - 1] == 46 || path[n - 1] == 47 || path[n - 1] == 92) {
+        n -= 1;
+    }
     if n < 8 {
         return false;
     }

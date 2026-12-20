@@ -1,4 +1,5 @@
-from RattleGenerated.Prelude use ThisTarget, List, Some, [], length, ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use ThisTarget, List, Some, [], length, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌∷◌
 from native.List use get_elem?
 mod Replay ⦃this_target : ThisTarget⦄ where
 
@@ -14,11 +15,17 @@ pub get_snoc : {A : Type 0} → (xs : List A) → (x : A) → get_elem? (xs ++ (
 get_snoc [] x = λ _. Some x
 get_snoc (_ ∷ ys) x = get_snoc ys x
 
+pub get_snoc_lt : {A : Type 0} → (xs : List A) → (x : A) → (j : ℕ) → j < length xs → get_elem? (xs ++ (x ∷ [])) j ≡ get_elem? xs j
+get_snoc_lt [] _ _ hj = absurd (omega hj)
+get_snoc_lt (y ∷ _) _ zero _ = λ _. Some y
+get_snoc_lt (_ ∷ ys) x (suc j) hj = get_snoc_lt ys x j (omega hj)
+
 pub check_and_mark_nonce-returns-then-nonce-nonce {𝓁} : check_and_mark_nonce-returns-then-nonce-nonce-goal {𝓁}
 check_and_mark_nonce-returns-then-nonce-nonce known =
     ( (known.loop-i.i, grind, (known.element-value.value, grind, grind)),
       (λ _. (known.loop-i.i, grind, (known.element-value.value, grind, grind))),
-      (λ h. absurd (grind h)) )
+      (λ h. absurd (grind h)),
+      (λ j _. grind) )
 
 pub check_and_mark_nonce-returns {𝓁} : check_and_mark_nonce-returns-goal {𝓁}
 check_and_mark_nonce-returns known =
@@ -43,4 +50,10 @@ check_and_mark_nonce-returns known =
        })),
        grind)),
       (λ h. absurd (grind h)),
-      (λ _. λ j hj kj hget. known.loop-i.invariant.1 j (grind hj) kj hget) )
+      (λ _. λ j hj kj hget. known.loop-i.invariant.1 j (grind hj) kj hget),
+      (λ j hj. grind (get_snoc_lt known.args.set.old.entries (record {
+          src_chain = known.args.src_chain;
+          dst_chain = known.args.dst_chain;
+          app_id = known.args.app_id;
+          nonce = known.args.nonce
+      }) j hj)) )

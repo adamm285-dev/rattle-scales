@@ -10,20 +10,22 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, TextIO
 
 from runner.os_layer import (
     APP_NAME,
     DEFAULT_WSL_DISTRO,
     cache_gc,
     detect_backend,
+    ensure_cache_dir,
     fetch_git_rev,
     get_cache_dir,
-    hash_tree,
+    hash_tree as hash_tree,
     scaffold_new_crate,
 )
 
 DEFAULT_MEMORY_BUDGET_GB = 48.0
+MAX_WIRE_FILE_BYTES = 2 * 1024 * 1024
 SAFE_CACHE_RE = re.compile(r"^build/[A-Za-z0-9_./-]+\.cache$")
 
 SCALES_BANNER = (
@@ -47,6 +49,19 @@ STEP_MEMORY_PEAK_GB: dict[str, float] = {
     "link": 1.0,
 }
 
+STEP_KIND_TAGS: dict[str, int] = {
+    "PURGE_CACHE": 0,
+    "interface": 1,
+    "bodies": 2,
+    "object": 3,
+    "link": 4,
+    "logic": 5,
+    "contracts": 6,
+    "theorem": 7,
+    "typing": 8,
+    "verdict": 9,
+}
+
 
 def validate_cache_target(target: str) -> bool:
     if not target or target.startswith("/") or ".." in target.split("/") or ".." in target:
@@ -59,6 +74,13 @@ def step_memory_gb(cmd_tokens: list[str]) -> float:
         if tok in STEP_MEMORY_PEAK_GB:
             return STEP_MEMORY_PEAK_GB[tok]
     return 1.0
+
+
+def _infer_exec_kind_tag(tokens: list[str]) -> int:
+    for tok in tokens:
+        if tok in STEP_KIND_TAGS:
+            return STEP_KIND_TAGS[tok]
+    return 1
 
 
 def build_backend_cmd(
@@ -92,7 +114,7 @@ def run_host_cmd(
 
 def prepare_single_file_scratch(rt_file: Path, cache_dir: Path | None = None) -> Path:
     """Create a temporary scratch workspace under SCALES_CACHE_DIR for `scales run/prove <file.rt>`."""
-    base = (cache_dir or get_cache_dir()) / "scratch"
+    base = ensure_cache_dir(cache_dir) / "scratch"
     base.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix=f"single_{rt_file.stem}_", dir=base))
     (scratch / "src").mkdir(parents=True, exist_ok=True)
@@ -105,15 +127,46 @@ def prepare_single_file_scratch(rt_file: Path, cache_dir: Path | None = None) ->
     return scratch
 
 
+def _read_bounded_utf8(path: Path) -> str:
+    if path.is_symlink():
+        raise ValueError(f"{APP_NAME}: refusing symlink workspace input: {path}")
+    size = path.stat().st_size
+    if size > MAX_WIRE_FILE_BYTES:
+        raise ValueError(f"{APP_NAME}: file exceeds wire cap ({size} > {MAX_WIRE_FILE_BYTES}): {path}")
+    return path.read_text(encoding="utf-8")
+
+
 def collect_workspace_wire_stdin(subcommand: str, workspace_dir: Path) -> str:
-    """Serialize subcommand + raw Scales.toml/Scales.lock bytes for core_bin stdin (zero parsing)."""
+    """Serialize subcommand + bounded workspace file list + Scales.toml/Scales.lock + specs for core_bin stdin."""
     lines = [f"MODE {subcommand}"]
+    # Enumerate regular relative paths (excluding .git/build) so core can enforce is_forbidden_build_hook
+    if workspace_dir.is_dir():
+        lines.append("BEGIN FILES")
+        for p in sorted(workspace_dir.rglob("*")):
+            rel = p.relative_to(workspace_dir)
+            if any(part in (".git", "build", "target", "__pycache__", ".venv") for part in rel.parts):
+                continue
+            if p.is_file() and not p.is_symlink():
+                lines.append(rel.as_posix())
+        lines.append("END FILES")
+
     for fname in ("Scales.toml", "Scales.lock"):
         p = workspace_dir / fname
         if p.is_file():
             lines.append(f"BEGIN {fname}")
-            lines.append(p.read_text(encoding="utf-8"))
+            lines.append(_read_bounded_utf8(p))
             lines.append(f"END {fname}")
+
+    # Stream local specs/*.antt and src/*.rt for canonical contract hashing in core
+    for subdir in ("specs", "src"):
+        d = workspace_dir / subdir
+        if d.is_dir():
+            for p in sorted(d.rglob("*")):
+                if p.is_file() and not p.is_symlink() and p.suffix in (".antt", ".rt"):
+                    rel = p.relative_to(workspace_dir).as_posix()
+                    lines.append(f"BEGIN SPEC {rel}")
+                    lines.append(_read_bounded_utf8(p))
+                    lines.append(f"END SPEC {rel}")
     return "\n".join(lines) + "\n"
 
 
@@ -123,14 +176,22 @@ def execute_plan(
     exec_fn: Callable[[list[str]], int] | None = None,
     transcript_out: list[dict[str, object]] | None = None,
     plan_only: bool = False,
-    out_stream=None,
+    out_stream: TextIO | None = None,
+    cwd: Path | None = None,
+    require_ok_sentinel: bool = False,
+    require_nonempty_exec: bool = False,
 ) -> int:
-    runner = exec_fn or (lambda cmd: run_host_cmd(cmd).returncode)
+    runner = exec_fn or (lambda cmd: run_host_cmd(cmd, cwd=cwd).returncode)
     out = out_stream or sys.stdout
     cache_absent_for_next = False
+    saw_ok = False
+    exec_count = 0
     for raw in plan_lines:
         line = raw.strip()
-        if not line or line == "OK":
+        if not line:
+            continue
+        if line in ("OK", "CHECK_OK"):
+            saw_ok = True
             continue
         if line.startswith("PURGE_CACHE "):
             target = line[len("PURGE_CACHE ") :].strip()
@@ -146,9 +207,20 @@ def execute_plan(
             if runner(["rm", "-rf", "--", target]) != 0 or runner(["test", "!", "-e", target]) != 0:
                 print(f"{APP_NAME}: failed to purge cache {target}", file=out)
                 return 2
+            if transcript_out is not None:
+                transcript_out.append(
+                    {
+                        "kind_tag": 0,
+                        "argv": ["PURGE_CACHE", target],
+                        "exit_code": 0,
+                        "cache_absent_before": True,
+                        "cache_target": target,
+                    }
+                )
             cache_absent_for_next = True
         elif line.startswith("EXEC "):
             cmd_str = line[len("EXEC ") :].strip()
+            exec_count += 1
             if plan_only:
                 print(cmd_str, file=out)
                 continue
@@ -164,10 +236,11 @@ def execute_plan(
             if transcript_out is not None:
                 transcript_out.append(
                     {
+                        "kind_tag": _infer_exec_kind_tag(tokens),
                         "argv": tokens,
                         "exit_code": rc,
                         "cache_absent_before": cache_absent_for_next,
-                        "output_sha256": "",
+                        "cache_target": "",
                     }
                 )
             cache_absent_for_next = False
@@ -181,14 +254,35 @@ def execute_plan(
         else:
             print(f"{APP_NAME}: unknown core directive: {line}", file=out)
             return 2
+    if require_ok_sentinel and not saw_ok:
+        print(f"{APP_NAME}: truncated core output (missing OK sentinel)", file=out)
+        return 2
+    if require_nonempty_exec and exec_count == 0:
+        print(f"{APP_NAME}: core planner emitted zero EXEC steps", file=out)
+        return 2
     return 0
 
 
 def format_transcript(records: list[dict[str, object]]) -> str:
-    return "\n".join(
-        f"TRANSCRIPT {r['exit_code']} {int(bool(r['cache_absent_before']))} {' '.join(r['argv'])}"  # type: ignore[arg-type]
-        for r in records
-    )
+    """Serialize unambiguous transcript wire payload for `MODE verify-transcript`."""
+    lines = ["MODE verify-transcript"]
+    for r in records:
+        kind_tag = int(r.get("kind_tag", 1))  # type: ignore[arg-type]
+        exit_code = int(r["exit_code"])  # type: ignore[arg-type]
+        absent = int(bool(r["cache_absent_before"]))
+        argv = list(r["argv"])  # type: ignore[arg-type]
+        # Length-safe token framing (replaces spaces inside single argv elements with %20)
+        safe_cmd = " ".join(str(tok).replace("%", "%25").replace(" ", "%20") for tok in argv)
+        lines.append(f"TRANSCRIPT {kind_tag} {exit_code} {absent} {safe_cmd}")
+    lines.append("END TRANSCRIPT")
+    return "\n".join(lines) + "\n"
+
+
+def _format_core_failure(proc: subprocess.CompletedProcess[str]) -> str:
+    parts = [p.strip() for p in (proc.stdout, proc.stderr) if p and p.strip()]
+    if parts:
+        return "\n".join(parts) + "\n"
+    return f"{APP_NAME}: core planner exited {proc.returncode}\n"
 
 
 def run_core_and_execute(
@@ -198,37 +292,54 @@ def run_core_and_execute(
     cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
     exec_fn: Callable[[list[str]], int] | None = None,
     plan_only: bool = False,
+    memory_budget_gb: float = DEFAULT_MEMORY_BUDGET_GB,
 ) -> int:
-    """Fail closed on any non-zero core exit; pass serialized workspace wire payload on stdin."""
+    """Fail closed on non-zero core exit, truncated stdout, empty build plans, or transcript mismatch."""
     ws = workspace_dir or Path.cwd()
-    wire_in = collect_workspace_wire_stdin(args[0] if args else "check", ws)
-    proc = cmd_fn([core_bin] + args, stdin_text=wire_in, capture=True)
+    sub = args[0] if args else "check"
+    wire_in = collect_workspace_wire_stdin(sub, ws)
+    proc = cmd_fn([core_bin] + args, cwd=ws, stdin_text=wire_in, capture=True)
     if proc.returncode != 0:
-        sys.stderr.write(proc.stderr or f"{APP_NAME}: core planner exited {proc.returncode}\n")
+        sys.stderr.write(_format_core_failure(proc))
         return proc.returncode
     transcript: list[dict[str, object]] = []
     rc = execute_plan(
         proc.stdout.splitlines(),
+        memory_budget_gb=memory_budget_gb,
         exec_fn=exec_fn,
         transcript_out=transcript,
         plan_only=plan_only,
+        cwd=ws,
+        require_ok_sentinel=True,
+        require_nonempty_exec=(sub in ("build", "prove", "run") and not plan_only),
     )
     if rc != 0 or plan_only:
         return rc
     if transcript:
         verify = cmd_fn(
             [core_bin, "--verify-transcript"],
+            cwd=ws,
             stdin_text=format_transcript(transcript),
             capture=True,
         )
         if verify.returncode != 0:
-            sys.stderr.write(verify.stderr or f"{APP_NAME}: transcript verification failed\n")
+            sys.stderr.write(_format_core_failure(verify))
             return verify.returncode
     return 0
 
 
+def _run_strict_core(workspace_dir: Path) -> int:
+    antt_core = os.environ.get("ANTT_CORE_BIN", "/root/src/rattle/antt/target/release/antt-core")
+    chk = run_host_cmd(
+        [antt_core, "--kernel", "both", "--allow-native-ext", "char,nat,string", "build"],
+        cwd=workspace_dir,
+        capture=False,
+    )
+    return chk.returncode
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = argv if argv is not None else sys.argv[1:]
+    args = list(argv) if argv is not None else sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
         if sys.stdout.isatty() and "--agent" not in args and "--json" not in args:
             print(SCALES_BANNER)
@@ -238,7 +349,12 @@ def main(argv: list[str] | None = None) -> int:
     if sub == "audit":
         return subprocess.run([sys.executable, "-m", "sdcs_ext.cli"] + args[1:], check=False).returncode
     if sub == "new" and len(args) >= 2:
-        scaffold_new_crate(args[1], Path.cwd(), is_bin=("--bin" in args[2:]))
+        scaffold_new_crate(
+            args[1],
+            Path.cwd(),
+            is_bin=("--bin" in args[2:]),
+            force=("--force" in args[2:]),
+        )
         print(f"{APP_NAME}: created crate {args[1]}")
         return 0
     if sub == "cache" and len(args) >= 2 and args[1] == "gc":
@@ -251,22 +367,51 @@ def main(argv: list[str] | None = None) -> int:
         fetch_git_rev(args[1], args[2], dest, expected_tree_hash=tree_hash)
         print(f"{APP_NAME}: fetched {args[2]} into {dest}")
         return 0
+
+    # Parse optional --max-mem-gb and --strict-core cleanly for all planner commands
+    memory_budget_gb = DEFAULT_MEMORY_BUDGET_GB
+    strict_core = False
+    clean_rest: list[str] = []
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok == "--strict-core":
+            strict_core = True
+            i += 1
+        elif tok == "--max-mem-gb" and i + 1 < len(args):
+            memory_budget_gb = float(args[i + 1])
+            i += 2
+        else:
+            clean_rest.append(tok)
+            i += 1
+
     core_bin = os.environ.get("SCALES_CORE_BIN", "/root/src/scales/core/build/scales_core")
-    if sub in ("run", "prove") and len(args) >= 2 and args[1].endswith(".rt"):
-        scratch = prepare_single_file_scratch(Path(args[1]))
+    if sub in ("run", "prove") and clean_rest and clean_rest[0].endswith(".rt"):
+        scratch = prepare_single_file_scratch(Path(clean_rest[0]))
         try:
-            return run_core_and_execute(core_bin, [sub], workspace_dir=scratch)
+            rc = run_core_and_execute(
+                core_bin,
+                [sub] + clean_rest[1:],
+                workspace_dir=scratch,
+                memory_budget_gb=memory_budget_gb,
+            )
+            if rc != 0:
+                return rc
+            return _run_strict_core(scratch) if (sub == "prove" and strict_core) else 0
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
-    if sub == "prove" and "--strict-core" in args[1:]:
-        core_args = [a for a in args[1:] if a != "--strict-core"]
-        rc = run_core_and_execute(core_bin, ["prove"] + core_args)
-        if rc != 0:
-            return rc
-        antt_core = os.environ.get("ANTT_CORE_BIN", "/root/src/rattle/antt/target/release/antt-core")
-        chk = run_host_cmd([antt_core, "--kernel", "both", "build"], capture=False)
-        return chk.returncode
-    return run_core_and_execute(core_bin, args, plan_only=(sub == "plan"))
+
+    rc = run_core_and_execute(
+        core_bin,
+        [sub] + clean_rest,
+        plan_only=(sub == "plan"),
+        memory_budget_gb=memory_budget_gb,
+    )
+    if rc != 0:
+        return rc
+    if sub == "prove" and strict_core:
+        return _run_strict_core(Path.cwd())
+    return 0
 
 
 if __name__ == "__main__":

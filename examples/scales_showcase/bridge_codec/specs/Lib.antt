@@ -40,3 +40,7 @@ has_key xs sc dc app n =
 abbrev pub no_key : List ReplayKey → ℕ → ℕ → ℕ → ℕ → Type 0
 no_key xs sc dc app n =
     (j : ℕ) → j < length xs → (k : ReplayKey) → get_elem? xs j ≡ Some k → key_eq k sc dc app n ≡ false
+
+abbrev pub preserves_history : List ReplayKey → List ReplayKey → Type 0
+preserves_history old new =
+    (j : ℕ) → j < length old → get_elem? new j ≡ get_elem? old j

@@ -1,10 +1,10 @@
--- Constructive List lemmas for coil_core proofs (zero axioms)
+-- Constructive List lemmas for scales_core proofs (zero axioms)
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], eqb, false, inl, inr, length, refl, true, ℕ, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌||◌, ◌⊎◌
 from native.List use get_elem?, set, take
 from Rattle.scales_core.types use PlanStep
-from Rattle.scales_core.specs use is_proved_step_tag, every_proved_preceded_by_purge
+from Rattle.scales_core.specs use is_proved_step_tag, every_proved_preceded_by_purge, purge_prefix
 
 pub get_elem_lt : {A : Type 0} → (xs : List A) → (i : ℕ) → (x : A)
     → get_elem? xs i ≡ Some x → i < length xs
@@ -105,17 +105,20 @@ ep_push_non_proved steps s hsteps hnp i x hx hpr =
     let hxi = get_snoc_lt steps s i hlt_old in
     let hres = hsteps i x grind_qf hpr in
     (hres.0,
+        hres.1,
         (λ prev hprev.
             let hpi = get_snoc_lt steps s (i - 1) grind_qf in
-            hres.1 prev grind_qf))
+            hres.2 prev grind_qf))
 
 pub ep_push_pair : (steps : List PlanStep) → (p s : PlanStep)
     → every_proved_preceded_by_purge steps
     → p.kind_tag ≡ 0
     → p.crate_id ≡ s.crate_id
     → p.cache_target ≡ s.cache_target
+    → p.payload ≡ purge_prefix ++ s.cache_target
+    → 0 < length s.payload
     → every_proved_preceded_by_purge ((steps ++ (p ∷ [])) ++ (s ∷ []))
-ep_push_pair steps p s hsteps htag hcid hcache =
+ep_push_pair steps p s hsteps htag hcid hcache hpp hsp =
     let h1 : every_proved_preceded_by_purge (steps ++ (p ∷ [])) =
         ep_push_non_proved steps p hsteps grind_qf
     in
@@ -131,11 +134,13 @@ ep_push_pair steps p s hsteps htag hcid hcache =
             let hxi = get_snoc_lt (steps ++ (p ∷ [])) s i grind_qf in
             let hres = h1 i x grind_qf hpr in
             (hres.0,
+                hres.1,
                 (λ prev hprev.
                     let hlt1 = get_snoc_lt (steps ++ (p ∷ [])) s (i - 1) grind_qf in
-                    hres.1 prev grind_qf))
+                    hres.2 prev grind_qf))
         | inr hge_i ↦
             (grind_qf,
+                grind_qf,
                 (λ prev hprev.
                     let hlt1 = get_snoc_lt (steps ++ (p ∷ [])) s (i - 1) grind_qf in
                     grind_qf))

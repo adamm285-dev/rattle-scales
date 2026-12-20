@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from runner.cli import validate_cache_target
+
 MUTATION_RULES: list[tuple[str, str, str]] = [
     ("flip_lt_to_le", " < ", " <= "),
     ("flip_le_to_lt", " <= ", " < "),
@@ -126,7 +128,9 @@ def run_mutation_audit(
     exec_fn: Callable[[list[str]], int | None] | None = None,
     use_wsl: bool = False,
 ) -> list[MutationResult]:
-    """Run rattle theorem over each mutant with target-env cache purge and honest exit classification."""
+    """Run rattle theorem over each mutant with validated cache purge and honest exit classification."""
+    if not validate_cache_target(cache_target):
+        raise ValueError(f"scales audit: unsafe mutation cache target rejected: {cache_target!r}")
     runner = exec_fn or (lambda cmd: _default_exec(cmd, use_wsl=use_wsl))
     original = source_path.read_text(encoding="utf-8")
     mutants = generate_mutants(original)
@@ -134,7 +138,9 @@ def run_mutation_audit(
     try:
         for m in mutants:
             source_path.write_text(m.mutated_source, encoding="utf-8")
-            runner(["rm", "-rf", "--", cache_target])
+            purge_rc = runner(["rm", "-rf", "--", cache_target])
+            if purge_rc != 0:
+                raise RuntimeError(f"scales audit: failed to purge mutation cache {cache_target!r}")
             rc = runner(theorem_cmd)
             results.append(
                 MutationResult(

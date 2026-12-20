@@ -4,7 +4,7 @@ Grounded directly in upstream `/root/src/rattle` (`skills/rattle/SKILL.md`, `ski
 
 **Locked Decisions (2026-12-19, Strict Rattle-First Boundary):**
 - **`core/` (100% of Scales's brains, pure `#[total]` Rattle + AnTT, zero FFI):** Owns ALL logic that can run without `execve`/sockets: `Scales.toml` & `Scales.lock` parsing, acyclic DAG resolution, canonical postorder, global crate-name uniqueness, zero-trust proof/axiom/foreign closure, exact zero-Bazel `rattle` command + `PURGE_CACHE` plan emission, `Scales.lock` contract-hash drift detection, `.verdict.axioms` allowlist verification, `scales tree --axioms` formatting, deterministic `SKILL.md:220` pattern-shadowing linting, and deterministic **vacuous `= ⊤` spec detection**.
-- **`runner/` (strictly <= ~150 lines of dumb Python 3, explicit TCB):** Zero planning, zero parsing, zero policy logic. Exists ONLY for what Rattle's `std` lacks (`fork`/`execve`, `git` fetch, WSL2 bridge, memory-cap process execution). Runs native Linux paths inside WSL2, blindly executes `PURGE_CACHE` / `EXEC` lines from `core`'s stdout, and feeds a structured **execution transcript** (exact argv, exit codes, `cache_absent_before`, output SHA-256) back into `core --verify-transcript` before exiting `0` (catches accidental runner bugs; we explicitly document the ~150-line runner as part of Scales's minimal auditable TCB).
+- **`runner/` (thin host Python 3 runner, explicit TCB):** Zero planning, zero parsing, zero policy logic. Exists ONLY for what Rattle's `std` lacks (`fork`/`execve`, `git` fetch, WSL2/Docker bridge, memory-cap process execution). Runs native Linux/WSL2/Docker commands, executes validated `PURGE_CACHE` / `EXEC` lines from `core`'s stdout, and feeds a structured **execution transcript** (`kind_tag`, `exit_code`, `cache_absent_before`) back into `core --verify-transcript` before exiting `0` (catches accidental runner bugs; documented explicitly as part of Scales's minimal auditable TCB).
 - **`sdcs_ext/` (minimal Python 3 sidecar, 100% offline by default):** Exists ONLY for process/packet operations Rattle cannot perform: running `rattle theorem` subprocesses for `scales audit --mutate`, archiving raw AnTT logs for Gate-D `--agent` distillation, and assembling a self-contained **Cold Sub-Agent Audit Packet** (`SDCS_Red`) so the user's host harness (Antigravity, Claude Code, Codex, Cursor) spawns a fresh, read-only cold sub-agent on the user's own frontier model with zero extra API keys or network calls. Optional `--ci-endpoint` supports headless CI runs (Gemini Decision 2 triage or local OpenAI-compatible server) only when explicitly invoked.
 
 ---
@@ -97,8 +97,8 @@ Pins `rattle_toolchain_sha256` (e.g. `"f33002fbf311d44a0c1d4df229dbcbed5bdb06e40
 
 > **Honest Scope:** Rattle proves `code == spec`; Scales proves the build plan and trust closure; nobody can formally prove `spec == intent`. `scales audit` stress-tests and falsifies specs via deterministic linters, formal contract mutation testing, and heuristic cold adversarial review.
 
-### Planned CLI Surface (`python -m runner.cli` / `Scales`)
-- `scales init` / `scales check` (parse + run verified `core/` planner dry-run)
+### CLI Surface (`python -m runner.cli` / `scales`)
+- `scales new <name> [--bin] [--force]` / `scales check` (scaffold starter crate or run verified `core/` planner dry-run)
 - `scales build` (fast unproved dev binary via `rattle object --baseline` + `rattle link`)
 - `scales prove [--strict-core]` (full zero-Bazel verified DAG with pre-step cache purge, `.verdict.axioms` verification, and `Scales.lock` verification; `--strict-core` rechecks finished proof artifacts through `antt-core` (`kernels/proved`), the independent proved kernel with zero elaborator; supports `--agent` / `--json` Gate-D output)
 - `scales tree --axioms` (dependency tree showing per-crate trust footprint: `[PURE 0 axioms]` vs axioms/unproved/foreign/contract-drift flags)

@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 use std::io::{self, Errno};
 use bridge_codec::{CrossChainMsg, ReplaySet, encode_canonical, decode_canonical, check_and_mark_nonce};
-use vault_ledger::{VaultState, apply_deposit, apply_redeem};
+use vault_ledger::{VaultState, apply_deposit, apply_redeem, mul_div_ceil};
 
 const STDOUT_FD: u32 = 1;
 
@@ -57,10 +57,24 @@ fn main() -> u8 {
         virtual_offset: 1_000,
     };
     let shares = apply_deposit(&mut vault, roundtrip.amount);
-    if shares <= vault.total_shares && vault.total_shares <= 10_000_000 && vault.total_assets <= 10_000_000 {
+    let ceil_check = mul_div_ceil(10, 3, 4);
+    if shares > 0
+        && shares <= vault.total_shares
+        && vault.total_shares <= 10_000_000
+        && vault.total_assets <= 10_000_000
+        && shares >= 2000
+    {
         let payout = apply_redeem(&mut vault, shares);
-        if roundtrip.nonce == 1 && first_accept && !duplicate_accept && shares > 0 && payout <= 500_000 {
-            let _ = write_all(b"TRACE_CLI_PROVED_OK: roundtrip=1 replay_first=true replay_dup=false shares>0 conservation=ok\n");
+        if roundtrip.nonce == 1
+            && roundtrip.fee == 100
+            && first_accept
+            && !duplicate_accept
+            && ceil_check == 8
+            && shares > 0
+            && payout > 0
+            && payout <= 500_000
+        {
+            let _ = write_all(b"TRACE_CLI_PROVED_OK: roundtrip=1 fee=100 replay_first=true replay_dup=false shares>0 payout>0 conservation=ok\n");
             return 0;
         }
     }

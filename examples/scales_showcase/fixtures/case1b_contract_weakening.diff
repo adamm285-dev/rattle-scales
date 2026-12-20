@@ -1,9 +1,11 @@
---- a/examples/scales_showcase/bridge_codec/specs/Lib.antt
-+++ b/examples/scales_showcase/bridge_codec/specs/Lib.antt
-@@ -5,4 +5,4 @@
- abbrev pub encode_model (m : CrossChainMsg) : List ℕ =
-     m.src_chain ∷ m.dst_chain ∷ m.app_id ∷ m.nonce ∷ m.sender ∷ m.recipient ∷ m.amount ∷ m.fee ∷ []
+--- a/examples/scales_showcase/bridge_codec/src/lib.rt
++++ b/examples/scales_showcase/bridge_codec/src/lib.rt
+@@ -46,7 +46,7 @@ fn read_u64_be(src: &[u8], offset: usize) -> u64
  
- abbrev pub encode_injective (a b : CrossChainMsg) : Type 0 =
--    encode_model a ≡ encode_model b → a ≡ b
-+    encode_model a ≡ encode_model b → a.nonce ≡ b.nonce
+ #[total]
+ pub fn encode_canonical(msg: CrossChainMsg) -> [u8; 64]
+-    ensures { specs.decode_bytes result ≡ msg }
++    ensures { (specs.decode_bytes result).nonce ≡ msg.nonce }
+ {
+     [
+         ((msg.src_chain / 72057594037927936) % 256) as u8,
