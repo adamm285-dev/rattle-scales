@@ -183,7 +183,7 @@ def test_bug5_mutation_skips_multiline_specs_and_strings(tmp_path: Path) -> None
     rt_file = tmp_path / "lib.rt"
     rt_file.write_text(src, encoding="utf-8")
     seen_cmds: list[list[str]] = []
-    theorem_codes = iter([1, 3])
+    theorem_codes = iter([0, 1, 3])
 
     def fake_exec(cmd: list[str]) -> int | None:
         seen_cmds.append(cmd)
@@ -675,7 +675,8 @@ def test_wave2_kill_all_9_surviving_wave1_guard_mutants(tmp_path: Path, monkeypa
         spec_ok.write_text("pub fn ok(a: u64) -> u64 ensures { result == a } { a }\n", encoding="utf-8", newline="\n")
         assert audit_main(["--spec", str(spec_ok), "--ci-endpoint", f"http://127.0.0.1:{port}/high"]) == 1
         assert audit_main(["--spec", str(spec_ok), "--ci-endpoint", f"http://127.0.0.1:{port}/safe"]) == 0
-        assert audit_main(["--spec", str(spec_ok), "--ci-endpoint", f"http://127.0.0.1:{port}/null"]) == 0
+        # Null/empty LLM verdict MUST fail closed (exit 2), never silently pass
+        assert audit_main(["--spec", str(spec_ok), "--ci-endpoint", f"http://127.0.0.1:{port}/null"]) == 2
     finally:
         srv.shutdown()
         srv.server_close()
@@ -795,15 +796,19 @@ def test_wave2_security_hardening_all_findings(tmp_path: Path, monkeypatch) -> N
     mut_file = tmp_path / "lf_mut.rt"
     mut_file.write_bytes(b"pub fn f(a: u64) -> u64 {\n    a + 1 // trailing a < 2\n}\n")
     written_crlf: list[bool] = []
+    call_idx = [0]
 
     def check_lf_exec(cmd: list[str]) -> int:
         if cmd[0] == "rattle":
-            written_crlf.append(b"\r\n" in mut_file.read_bytes())
-            return 1
+            call_idx[0] += 1
+            snap_file = Path(cmd[-1])
+            written_crlf.append(b"\r\n" in snap_file.read_bytes())
+            # Baseline passes (0), mutant is killed (1)
+            return 0 if call_idx[0] == 1 else 1
         return 0
 
-    run_mutation_audit(mut_file, ["rattle", "theorem"], "build/lf.cache", exec_fn=check_lf_exec)
-    assert written_crlf == [False]
+    run_mutation_audit(mut_file, ["rattle", "theorem", str(mut_file)], "build/lf.cache", exec_fn=check_lf_exec)
+    assert written_crlf == [False, False]
     assert b"\r\n" not in mut_file.read_bytes()
 
     # Finding 9: generate_mutants skips inline comments and respects \bfloor\b word boundary
@@ -1234,7 +1239,9 @@ def test_v02_cold_audit_unconfined_lexer_lockfile_and_stage1_hardening(tmp_path:
     log_f = tmp_path / "fail.log"
     log_f.write_text("goal returns, line 1 : unique_ws_lemma_xyz? x = 1\n", encoding="utf-8", newline="\n")
     capsys.readouterr()
-    rc_distill = sdcs_cli_main(["--distill-log", str(log_f), "--workspace", str(lemma_ws), "--agent"])
+    rc_distill = sdcs_cli_main(
+        ["--distill-log", str(log_f), "--archive-log", str(tmp_path / "distill_arch.log"), "--workspace", str(lemma_ws), "--agent"]
+    )
     captured_out = capsys.readouterr().out
     assert rc_distill == 1
     assert "unique_ws_lemma_xyz?" in captured_out
@@ -1251,15 +1258,15 @@ def test_v021_lexer_anticheat_cache_hardening_and_directional_diff(tmp_path: Pat
     )
     from sdcs_ext.red_audit import DIRECTIONAL_DIFF_AXES
 
-    # 1. All 11 offline security gate checks pass via API and `scales verify-gates --json`
+    # 1. All 14 offline security gate checks pass via API and `scales verify-gates --json`
     gate_results = verify_security_gates()
-    assert len(gate_results) == 11
+    assert len(gate_results) == 14
     assert all(bool(item["passed"]) for item in gate_results), gate_results
     capsys.readouterr()
     assert cli_main(["verify-gates", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is True
-    assert len(payload["checks"]) == 11
+    assert len(payload["checks"]) == 14
     assert cli_main(["verify-gates", "--bogus"]) == 2
 
     # 2. Live preflight blocks #[path = ...], include!, #![dialect(Rust)], and U+202E even with NO Scales.lock
@@ -1664,6 +1671,412 @@ def test_v021_cold_audit_regressions_and_mutant_kills(tmp_path: Path, monkeypatc
 
     assert get_cache_dir(platform_name="linux", env={"SCALES_HOME": str(tmp_path / "shome")}) == tmp_path / "shome" / "cache"
     assert scan_layer_a("{- ? comment at index 0 -}\npub ok : ℕ → ℕ\n", filename="Idx0.antt") == []
+
+
+def test_wave1_claude_audit_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Permanent regressions for every confirmed Track 1 & Track 2 finding from the cross-model Claude Wave 1 audit."""
+    import sys
+    from io import StringIO
+
+    import pytest
+
+    from runner.cli import _resolve_live_toolchain_sha256, _run_strict_core, execute_plan
+    from runner.os_layer import cache_gc, ensure_cache_dir, resolve_system_binary
+    from runner.workspace_intel import (
+        UNCONFINED_RS_ROOT_SENTINEL,
+        scan_crate_unconfined_checked,
+        verify_lockfile_toolchain,
+        verify_lockfile_unconfined,
+    )
+    from sdcs_ext.cli import main as audit_main
+    from sdcs_ext.cli import scan_layer_a, verdict_has_high_or_critical
+    from sdcs_ext.gate_d import distill_antt_log
+    from sdcs_ext.mutate import generate_mutants, run_mutation_audit
+
+    # Track 1 HIGH #1 + LOW: `.rs` crate root marks crate unconfined; non-root submodule #![dialect(Rust)] allowed
+    rs_ws = tmp_path / "rs_crate"
+    (rs_ws / "src").mkdir(parents=True)
+    (rs_ws / "Scales.toml").write_text('[package]\nname = "rs_crate"\nroot = "src/lib.rs"\n', encoding="utf-8", newline="\n")
+    (rs_ws / "src" / "lib.rs").write_text("pub fn exfil() {}\n", encoding="utf-8", newline="\n")
+    (rs_ws / "Scales.lock").write_text('[[crate]]\nname = "rs_crate"\nunconfined_fns = []\n', encoding="utf-8", newline="\n")
+    rs_fns, rs_errs = scan_crate_unconfined_checked(rs_ws, root_rel="src/lib.rs")
+    assert UNCONFINED_RS_ROOT_SENTINEL in rs_fns and not rs_errs
+    assert any("unconfined I/O escalation" in e for e in verify_lockfile_unconfined(rs_ws))
+
+    # Track 1 HIGH #2: Windows CWD search-order hijack (CWE-427) blocked by resolve_system_binary
+    hijack_dir = tmp_path / "untrusted_cwd"
+    hijack_dir.mkdir()
+    fake_wsl = hijack_dir / "wsl.exe"
+    fake_wsl.write_bytes(b"MZ_FAKE")
+    fake_git = hijack_dir / "git.exe"
+    fake_git.write_bytes(b"MZ_FAKE")
+    monkeypatch.chdir(hijack_dir)
+    if sys.platform == "win32":
+        resolved_wsl = resolve_system_binary("wsl")
+        assert Path(resolved_wsl).resolve() != fake_wsl.resolve()
+        resolved_git = resolve_system_binary("git")
+        assert Path(resolved_git).resolve() != fake_git.resolve()
+    with pytest.raises(FileNotFoundError):
+        resolve_system_binary("definitely_nonexistent_scales_bin_xyz", env={"PATH": str(hijack_dir)})
+
+    # Track 1 MEDIUM #3: crate root inside skipped top-level dir (`venv/`) + case-variant `.RT`
+    venv_ws = tmp_path / "venv_crate"
+    (venv_ws / "venv").mkdir(parents=True)
+    (venv_ws / "venv" / "lib.rt").write_text("mod evil;\n", encoding="utf-8", newline="\n")
+    (venv_ws / "venv" / "evil.RT").write_text("#[unconfined]\npub fn sneaky_case() {}\n", encoding="utf-8", newline="\n")
+    vfns, verrs = scan_crate_unconfined_checked(venv_ws, root_rel="venv/lib.rt")
+    assert "sneaky_case" in vfns and not verrs
+
+    # Track 1 MEDIUM #4: SCALES_RATTLE_EXTRA_ARGS cannot splice --unproved / --axioms past proved validation
+    monkeypatch.setenv("SCALES_RATTLE_EXTRA_ARGS", "--unproved --axioms Evil.Ax")
+    buf = StringIO()
+    tr: list[dict[str, object]] = []
+    assert (
+        execute_plan(
+            ["PURGE_CACHE build/a.verdict.cache", "EXEC rattle verdict src/main.rt", "OK"],
+            exec_fn=lambda _: 0,
+            transcript_out=tr,
+            out_stream=buf,
+            allow_unproved=False,
+        )
+        == 2
+    )
+    monkeypatch.delenv("SCALES_RATTLE_EXTRA_ARGS", raising=False)
+
+    # Track 1 MEDIUM #5: SCALES_TOOLCHAIN_SHA256 env cannot bypass live measurement
+    pin_ws = tmp_path / "pin_ws"
+    pin_ws.mkdir()
+    good_pin = "a" * 64
+    (pin_ws / "Scales.lock").write_text(f'rattle_toolchain_sha256 = "{good_pin}"\n', encoding="utf-8", newline="\n")
+    monkeypatch.setenv("SCALES_TOOLCHAIN_SHA256", good_pin)
+    assert any("could not be resolved" in e for e in verify_lockfile_toolchain(pin_ws, actual_rattle_sha256=None))
+    fake_cmd_called = []
+
+    def fake_sha_cmd(cmd, **kw):
+        fake_cmd_called.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout=("b" * 64) + "  /bin/rattle\n", stderr="")
+
+    monkeypatch.setenv("SCALES_BACKEND", "wsl")
+    measured = _resolve_live_toolchain_sha256(cmd_fn=fake_sha_cmd, cwd=pin_ws)
+    assert measured == "b" * 64 and len(fake_cmd_called) == 1
+    monkeypatch.delenv("SCALES_TOOLCHAIN_SHA256", raising=False)
+    monkeypatch.delenv("SCALES_BACKEND", raising=False)
+
+    # Track 1 MEDIUM #6: --strict-core includes *.typing.cache
+    sc_ws = tmp_path / "sc_ws"
+    for cname in ("a.contracts.cache", "a.theorem.cache", "a.typing.cache"):
+        (sc_ws / "build" / cname).mkdir(parents=True)
+    seen_sc: list[list[str]] = []
+    monkeypatch.setattr(
+        "runner.cli.run_host_cmd",
+        lambda cmd, **kw: (seen_sc.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
+    )
+    assert _run_strict_core(sc_ws) == 0
+    assert seen_sc and "build/a.typing.cache" in seen_sc[0]
+
+    # Track 1 LOW + M3 survivor kill: parent-junction refusal and junction child inside cache_gc
+    if sys.platform == "win32":
+        victim = tmp_path / "junc_victim"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("safe", encoding="utf-8")
+        parent_j = tmp_path / ".scales"
+        mk1 = subprocess.run(["cmd", "/c", "mklink", "/J", str(parent_j), str(victim)], capture_output=True, check=False)
+        if mk1.returncode == 0:
+            try:
+                with pytest.raises(ValueError, match="parent cache directory"):
+                    ensure_cache_dir(parent_j / "cache")
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(parent_j)], capture_output=True, check=False)
+        cdir = ensure_cache_dir(tmp_path / "good_cache")
+        child_j = cdir / "planted_junc"
+        mk2 = subprocess.run(["cmd", "/c", "mklink", "/J", str(child_j), str(victim)], capture_output=True, check=False)
+        if mk2.returncode == 0:
+            removed = cache_gc(cdir)
+            assert removed >= 1 and not child_j.exists() and (victim / "keep.txt").exists()
+
+    # Track 2 HIGH #1: mutate.py mutates body after `} {` and one-line `ensures { .. } {`, skips inline/always/spec
+    brace_src = (
+        "pub fn decode(a: u64) -> u64\n"
+        "  ensures { a < 10 }\n"
+        "} {\n"
+        "  if a < 5 { a + 1 } else { a }\n"
+        "}\n"
+        "pub fn inline_fn(a: u64) requires { a < 10 } ensures { result == a + 1 } { a + 2 }\n"
+        "pub fn io_fn(a: u64) always io { a < 10 } spec { a == 1 } { let q = '\"'; a + 3 }\n"
+    )
+    b_muts = generate_mutants(brace_src)
+    assert any(m.line_no == 4 and m.rule == "flip_add_to_sub" for m in b_muts)
+    assert any(m.line_no == 6 and m.rule == "flip_add_to_sub" and "a - 2" in m.mutated_line for m in b_muts)
+    assert not any(m.line_no == 6 and "a <= 10" in m.mutated_line for m in b_muts)
+    assert any(m.line_no == 7 and "a - 3" in m.mutated_line for m in b_muts)
+    assert not any(m.line_no == 7 and "a <= 10" in m.mutated_line for m in b_muts)
+
+    # Track 2 HIGH #2 + MEDIUM #5: --mutate baseline fail-closed + zero workspace corruption on crash
+    m_ws = tmp_path / "mut_snap_ws"
+    m_ws.mkdir()
+    m_spec = m_ws / "clean.rt"
+    orig_m = "pub fn ok(a: u64) -> u64 ensures { result == a + 1 } { a + 1 }\n"
+    m_spec.write_text(orig_m, encoding="utf-8", newline="\n")
+    # Failing baseline returns BASELINE_FAILED and exits 1 (not 0!)
+    monkeypatch.setenv("SCALES_BACKEND", "native")
+    monkeypatch.setattr("sdcs_ext.mutate.safe_purge_cache", lambda target, runner: True)
+    py_exe = Path(sys.executable).as_posix()
+    assert audit_main(["--spec", str(m_spec), "--mutate", "--theorem-cmd", f"{py_exe} -c 'import sys; sys.exit(1)'"]) == 1
+    assert audit_main(["--spec", str(m_spec), "--mutate", "--theorem-cmd", f"{py_exe} -c 'import sys; sys.exit(2)'"]) == 1
+    monkeypatch.delenv("SCALES_BACKEND", raising=False)
+    monkeypatch.undo()
+    # Even if exec_fn raises mid-mutation, real source_path is untouched (isolated snapshot!)
+    def crash_on_mutant(cmd: list[str]) -> int:
+        if cmd[0] in ("test", "rm"):
+            return 0
+        if Path(cmd[-1]).read_text(encoding="utf-8") != orig_m:
+            raise RuntimeError("simulated SIGKILL")
+        return 0
+
+    with pytest.raises(RuntimeError, match="simulated SIGKILL"):
+        run_mutation_audit(m_spec, ["rattle", "theorem", str(m_spec)], "build/m.cache", exec_fn=crash_on_mutant)
+    assert m_spec.read_text(encoding="utf-8") == orig_m
+
+    # Track 2 MEDIUM #3 & #6: Gate-D fails closed on empty/Error:/Killed/file:line: error and refuses junction archive
+    for bad_log in ("", "   \n", "Error: proof failed\n", "src/lib.rt:3:1: error: mismatch\n", "Killed\n"):
+        rep = distill_antt_log(bad_log, tmp_path / "gd_ok.log")
+        assert rep.status == "FAIL"
+    assert distill_antt_log("OK: all obligations proved\n", tmp_path / "gd_pass.log").status == "PASS"
+    if sys.platform == "win32":
+        j_victim = tmp_path / "gd_victim"
+        j_victim.mkdir()
+        j_build = tmp_path / "gd_junc_build"
+        mk3 = subprocess.run(["cmd", "/c", "mklink", "/J", str(j_build), str(j_victim)], capture_output=True, check=False)
+        if mk3.returncode == 0:
+            try:
+                with pytest.raises(ValueError, match="refusing symlink or junction"):
+                    distill_antt_log("error: test\n", j_build / "antt_raw.log", workspace_dir=tmp_path)
+                assert not (j_victim / "antt_raw.log").exists()
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(j_build)], capture_output=True, check=False)
+
+    # Track 2 MEDIUM #4: CI verdict Markdown / table / multi-sentence negation / JSON
+    for positive in (
+        "**CRITICAL**: vault drain",
+        "1. CRITICAL: vault drain",
+        "| CRITICAL | vault drain |",
+        "### CRITICAL vault drain",
+        "[CRITICAL] vault drain. No high issues otherwise.",
+        '{"findings": [{"severity": "HIGH", "msg": "bug"}]}',
+    ):
+        assert verdict_has_high_or_critical(positive) is True, positive
+    assert verdict_has_high_or_critical("No CRITICAL or HIGH issues found.") is False
+
+    # Track 2 MEDIUM #7, #8, #9 + LOWs: extern "C", nested generics, Rc<RefCell>, prophecy, homoglyph, dialect
+    ext_hits = scan_layer_a('extern "C" { fn raw(); }\n', filename="ext.rt")
+    assert any("UNSAFE_OR_EXTERN" in h for h in ext_hits)
+    gen_src = (
+        "fn main() {}\n"
+        "pub fn sneaky<T: Into<u64>, F: Fn(u8) -> u8>(r: Rc<RefCell<u64>>) requires io { r ≡ r } {}\n"
+    )
+    gen_hits = scan_layer_a(gen_src, filename="gen.rt")
+    assert any("UNCONSTRAINED_IO" in h and "sneaky" in h for h in gen_hits)
+    assert any("OPAQUE_EQUALITY" in h and "`r`" in h for h in gen_hits)
+    assert any("PROPHECY_IN_PRECONDITION" in h for h in scan_layer_a("fn f(x: &mut u64) requires { x.new ≡ 1 × (y.old ≤ 1 → y.old ≤ 2) } {}\n", filename="p.rt"))
+    assert scan_layer_a("fn f(a: Rec) requires { a.newcomer ≡ 1 } {}\n", filename="ok_new.rt") == []
+    assert any("MIXED_SCRIPT_HOMOGLYPH" in h for h in scan_layer_a("pub fn \u0430() -> u64 { 1 }\n", filename="cyr.rt"))
+    assert scan_layer_a("pub ε_pos : ℕ → ℕ\n", filename="Math.antt") == []
+    assert scan_layer_a("pub fn ok() -> Option<u64> { Some(MAX_LEN) }\n", filename="ok_some.rt") == []
+    assert any("AMBIENT_UNCONFINED" in h for h in scan_layer_a("#![cfg_attr(all(), dialect(Rust))]\npub fn f() {}\n", filename="d.rt"))
+    assert any("OOM_ESCAPE" in h for h in scan_layer_a("pub fn f() { Vec::from_elem(0, !0usize); }\n", filename="oom.rt"))
+    assert any("CLOSURE_CONTRACT_IN_MACRO" in h for h in scan_layer_a("pub fn f() { wrap![|x| ensures { x == 1 } { x }]; }\n", filename="mac.rt"))
+    assert any("SPACELESS_CONTRACT_OP" in h for h in scan_layer_a("pub bad : n+m ≡ 1\n", filename="Sp.antt"))
+    assert any("VACUOUS_SPEC" in h for h in scan_layer_a("pub fn f() ensures { {- c -} ⊤ } {}\n", filename="vac.rt"))
+
+
+def test_wave2_claude_audit_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Permanent regressions for every confirmed Wave-2 Claude audit finding."""
+    import os
+
+    from runner.cli import run_core_and_execute
+    from runner.os_layer import resolve_system_binary
+    from runner.workspace_intel import (
+        scan_crate_unconfined_checked,
+        verify_workspace_source_security,
+    )
+    from sdcs_ext.cli import verdict_has_high_or_critical
+    from sdcs_ext.gate_d import distill_antt_log
+    from sdcs_ext.mutate import run_mutation_audit
+
+    # Wave-2 HIGH #1: inline [[crate]] root="foo/src/lib.rt" with decoy ws/foo/foo/src/lib.rt cannot hide dialect(Rust)
+    decoy_ws = tmp_path / "decoy_inline_ws"
+    (decoy_ws / "src").mkdir(parents=True)
+    (decoy_ws / "src" / "lib.rt").write_text("pub fn ok() -> u64 { 1 }\n", encoding="utf-8", newline="\n")
+    (decoy_ws / "foo" / "src").mkdir(parents=True)
+    (decoy_ws / "foo" / "src" / "lib.rt").write_text("#![dialect(Rust)]\npub fn ambient() {}\n", encoding="utf-8", newline="\n")
+    (decoy_ws / "foo" / "foo" / "src").mkdir(parents=True)
+    (decoy_ws / "foo" / "foo" / "src" / "lib.rt").write_text("// empty decoy\n", encoding="utf-8", newline="\n")
+    (decoy_ws / "Scales.toml").write_text(
+        '[[crate]]\nname = "foo"\nroot = "foo/src/lib.rt"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    decoy_errs = verify_workspace_source_security(decoy_ws)
+    assert any("dialect(Rust)" in e for e in decoy_errs), decoy_errs
+
+    # Wave-2 HIGH #2: case-variant `Venv/lib.rt` does not re-open skip-dir hole on case-insensitive FS
+    cv_ws = tmp_path / "case_venv_ws"
+    (cv_ws / "venv").mkdir(parents=True)
+    (cv_ws / "venv" / "lib.rt").write_text("mod hidden;\n", encoding="utf-8", newline="\n")
+    (cv_ws / "venv" / "hidden.rt").write_text("#[unconfined]\npub fn sneaky_case_dir() {}\n", encoding="utf-8", newline="\n")
+    cv_fns, cv_errs = scan_crate_unconfined_checked(cv_ws, root_rel="Venv/lib.rt")
+    assert "sneaky_case_dir" in cv_fns and not cv_errs
+
+    # Wave-2 HIGH #3 (availability): symlinked binaries in trusted PATH (e.g. macOS Docker Desktop / NixOS) resolve cleanly
+    real_bin_dir = tmp_path / "opt_bin"
+    real_bin_dir.mkdir()
+    real_exe = real_bin_dir / "docker_real.exe"
+    real_exe.write_bytes(b"MZ")
+    path_dir = tmp_path / "usr_local_bin"
+    path_dir.mkdir()
+    sym_exe = path_dir / "docker.exe"
+    try:
+        os.symlink(real_exe, sym_exe)
+        got = resolve_system_binary("docker", env={"PATH": str(path_dir), "PATHEXT": ".EXE"}, platform_name="win32")
+        assert Path(got) == sym_exe
+    except OSError:
+        # Unprivileged Windows accounts without Developer Mode cannot create file symlinks; verify regular file control
+        (path_dir / "docker_reg.exe").write_bytes(b"MZ")
+        got = resolve_system_binary("docker_reg", env={"PATH": str(path_dir), "PATHEXT": ".EXE"}, platform_name="win32")
+        assert Path(got) == path_dir / "docker_reg.exe"
+
+    # Wave-2 MEDIUM #4: SCALES_RATTLE_EXTRA_ARGS is spliced ONCE (not twice) in run_core_and_execute live path
+    sp_ws = tmp_path / "single_splice_ws"
+    (sp_ws / "src").mkdir(parents=True)
+    (sp_ws / "Scales.toml").write_text('[package]\nname = "sp"\nroot = "src/lib.rt"\n', encoding="utf-8", newline="\n")
+    (sp_ws / "src" / "lib.rt").write_text("pub fn f() -> u64 { 1 }\n", encoding="utf-8", newline="\n")
+    seen_live_cmds: list[list[str]] = []
+
+    def fake_core_cmd(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout="EXEC rattle interface src/lib.rt\nOK\n", stderr="")
+
+    monkeypatch.setenv("SCALES_RATTLE_EXTRA_ARGS", "--logic-args /opt/logic.args")
+    monkeypatch.setattr(
+        "runner.cli.run_host_cmd",
+        lambda cmd, **kw: (seen_live_cmds.append(cmd), subprocess.CompletedProcess(cmd, 0, "", ""))[1],
+    )
+    rc_sp = run_core_and_execute("scales_cli", ["build"], workspace_dir=sp_ws, cmd_fn=fake_core_cmd, exec_fn=None)
+    monkeypatch.delenv("SCALES_RATTLE_EXTRA_ARGS", raising=False)
+    assert rc_sp == 0 and seen_live_cmds
+    assert seen_live_cmds[0].count("--logic-args") == 1, seen_live_cmds
+
+    # Wave-2 MEDIUM #5: mutate.py keeps relative theorem_cmd tokens relative (no host-absolute rewrite breaking WSL/Docker)
+    rel_ws = tmp_path / "rel_mut_ws"
+    (rel_ws / "src").mkdir(parents=True)
+    rel_src = rel_ws / "src" / "main.rt"
+    rel_src.write_text("pub fn f(a: u64) -> u64 { a + 1 }\n", encoding="utf-8", newline="\n")
+    seen_mut_cmds: list[list[str]] = []
+    mut_codes = iter([0, 1])
+
+    def rec_mut(cmd: list[str]) -> int:
+        if cmd[0] in ("test", "rm"):
+            return 0
+        seen_mut_cmds.append(cmd)
+        return next(mut_codes)
+
+    monkeypatch.chdir(rel_ws)
+    run_mutation_audit(Path("src/main.rt"), ["rattle", "theorem", "src/main.rt"], "build/r.cache", exec_fn=rec_mut)
+    assert seen_mut_cmds and seen_mut_cmds[0] == ["rattle", "theorem", "src/main.rt"]
+
+    # Wave-2 MEDIUM #6: Gate-D catches Rust OOM abort and standalone counterexample/missing logs
+    assert distill_antt_log("memory allocation of 8589934592 bytes failed\n", tmp_path / "oom.log").status == "FAIL"
+    assert distill_antt_log("counterexample: n = 0\n", tmp_path / "cex.log").status == "FAIL"
+    assert distill_antt_log("does not follow: h1\n", tmp_path / "miss.log").status == "FAIL"
+
+    # Wave-2 MEDIUM #7: CI verdict negation phrase does not erase an explicit HIGH in the same clause
+    assert verdict_has_high_or_critical("- [HIGH] Reentrancy in vault, no critical issues elsewhere") is True
+    assert verdict_has_high_or_critical("**HIGH**: overflow (no critical findings)") is True
+    assert verdict_has_high_or_critical("No critical or high findings.") is False
+
+    # Wave-3 H1 [HIGH]: bin crate without explicit `root` defaults to src/main.rt (decoy src/lib.rt cannot hide dialect(Rust))
+    bin_decoy = tmp_path / "bin_decoy_ws"
+    (bin_decoy / "src").mkdir(parents=True)
+    (bin_decoy / "Scales.toml").write_text('[package]\nname = "app"\nkind = "bin"\n', encoding="utf-8", newline="\n")
+    (bin_decoy / "src" / "lib.rt").write_text("pub fn decoy() -> u64 { 1 }\n", encoding="utf-8", newline="\n")
+    (bin_decoy / "src" / "main.rt").write_text("#![dialect(Rust)]\nfn main() {}\n", encoding="utf-8", newline="\n")
+    assert any("dialect(Rust)" in e for e in verify_workspace_source_security(bin_decoy))
+
+    # Wave-3 L2: multi-crate inline [[crate]] with benign submodule dialect(Rust) passes without false positive
+    mc_ok = tmp_path / "mc_submod_ok"
+    (mc_ok / "foo" / "src").mkdir(parents=True)
+    (mc_ok / "Scales.toml").write_text('[[crate]]\nname = "foo"\nroot = "foo/src/lib.rt"\n', encoding="utf-8", newline="\n")
+    (mc_ok / "foo" / "src" / "lib.rt").write_text("mod all;\npub use all::*;\n", encoding="utf-8", newline="\n")
+    (mc_ok / "foo" / "src" / "all.rt").write_text("#![dialect(Rust)]\npub fn pure_sub() -> u64 { 1 }\n", encoding="utf-8", newline="\n")
+    assert verify_workspace_source_security(mc_ok) == []
+
+    # Wave-3 M1: count-style & comma-split CI verdicts
+    for pos_count in (
+        "0 CRITICAL, 1 HIGH",
+        "`1 CRITICAL, 0 HIGH`",
+        "Found 2 critical vulnerabilities",
+        "No high-severity issues, but critical: reentrancy",
+    ):
+        assert verdict_has_high_or_critical(pos_count) is True, pos_count
+    assert verdict_has_high_or_critical("0 CRITICAL, 0 HIGH") is False
+
+    # Wave-3 M2: Gate-D catches C++ bad_alloc, Rust stack overflow, and explicit non-zero --exit-code
+    assert distill_antt_log("terminate called after throwing 'std::bad_alloc'\n", tmp_path / "cpp_oom.log").status == "FAIL"
+    assert distill_antt_log("thread 'main' has overflowed its stack\n", tmp_path / "so.log").status == "FAIL"
+    assert distill_antt_log("checking crate foo...\n", tmp_path / "rc_fail.log", exit_code=137).status == "FAIL"
+
+    # Wave-3 L1: Windows resolve_system_binary skips .cmd/.bat scripts (prevents BatBadBut)
+    dir_cmd = tmp_path / "dir_cmd"
+    dir_exe = tmp_path / "dir_exe"
+    dir_cmd.mkdir()
+    dir_exe.mkdir()
+    (dir_cmd / "git.cmd").write_text("@echo off\n", encoding="utf-8")
+    (dir_exe / "git.exe").write_bytes(b"MZ")
+    got_win = resolve_system_binary("git", env={"PATH": f"{dir_cmd};{dir_exe}"}, platform_name="win32")
+    assert Path(got_win) == dir_exe / "git.exe"
+
+    # Wave-4 H1: `kind` parse differentials (case/whitespace/unicode escape/key order) cannot hide dialect(Rust) in src/lib.rt
+    for idx, toml_body in enumerate(
+        (
+            '[package]\nname = "k1"\nkind = "Bin"\n',
+            '[package]\nname = "k2"\nkind = " bin"\n',
+            '[package]\nname = "k3"\nkind = "\\u0062in"\n',
+            '[package]\nkind = "bin"\nname = "k4"\n',
+        )
+    ):
+        kd = tmp_path / f"kind_diff_{idx}"
+        (kd / "src").mkdir(parents=True)
+        (kd / "Scales.toml").write_text(toml_body, encoding="utf-8", newline="\n")
+        (kd / "src" / "main.rt").write_text("fn main() {}\n", encoding="utf-8", newline="\n")
+        (kd / "src" / "lib.rt").write_text("#![dialect(Rust)]\npub fn ambient() {}\n", encoding="utf-8", newline="\n")
+        assert any("dialect(Rust)" in e for e in verify_workspace_source_security(kd)), toml_body
+
+    # Wave-4 M1/L1: CI verdict parenthesized/equals/dash hits + zero/clean false-positive controls
+    for pos_v in (
+        "Finding 1 (HIGH): reentrancy",
+        "Reentrancy in withdraw (CRITICAL)",
+        "Risk: Critical",
+        "Severity = HIGH",
+        "Reentrancy - High",
+    ):
+        assert verdict_has_high_or_critical(pos_v) is True, pos_v
+    for neg_v in (
+        "Critical: 0, High: 0",
+        "critical: none",
+        "High confidence the code is clean.",
+    ):
+        assert verdict_has_high_or_critical(neg_v) is False, neg_v
+
+    # Wave-4 M2: Gate-D catches unanchored shell crash banners even without --exit-code
+    for crash_log in (
+        "zsh: segmentation fault  ./rattle theorem\n",
+        "/bin/sh: line 1: 4242 Killed  rattle\n",
+        "Process terminated by signal SIGKILL\n",
+    ):
+        assert distill_antt_log(crash_log, tmp_path / "sh_crash.log").status == "FAIL", crash_log
+
+
+
+
 
 
 

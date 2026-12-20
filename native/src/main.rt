@@ -19,6 +19,7 @@ unsafe extern "C" {
         argv_blob: &[u8],
         argc: usize,
         mem_limit_bytes: u64,
+        expected_sha256: &[u8],
     ) -> i32;
 }
 
@@ -665,6 +666,9 @@ fn parse_manifest_lines(manifest_lines: &[Vec<u8>]) -> Result<ParsedManifest, Ve
             }
             let name = extract_quoted_value(&line, b"name");
             if name.len() > 0 {
+                if crates.len() >= MAX_LOCAL_CRATES {
+                    return Err(fs_ops::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
+                }
                 crates.push(scales_core::CrateInfo {
                     id: crates.len(),
                     name,
@@ -848,6 +852,7 @@ fn parse_lockfile_toolchain_sha256(lock_path: &[u8]) -> Result<Option<Vec<u8>>, 
     let lock_bytes = fs_ops::safe_read_regular_file(lock_path, MAX_MANIFEST_BYTES)?;
     let lines = split_lines(&lock_bytes);
     let mut sec: u64 = 0;
+    let mut seen_header = false;
     let mut i: usize = 0;
     while i < lines.len() {
         let line = strip_toml_comment(&lines[i]);
@@ -856,15 +861,16 @@ fn parse_lockfile_toolchain_sha256(lock_path: &[u8]) -> Result<Option<Vec<u8>>, 
             continue;
         }
         if line[0] == 91 {
+            seen_header = true;
             sec = parse_toml_section(&line);
             i += 1;
             continue;
         }
-        if sec == 0 || sec == 7 {
+        if (!seen_header && sec == 0) || sec == 7 {
             if find_key_value_start(&line, b"rattle_toolchain_sha256") < line.len() {
-                let pin = extract_any_string_or_bare_value(&line, b"rattle_toolchain_sha256");
+                let pin = extract_quoted_value(&line, b"rattle_toolchain_sha256");
                 if !is_hex_sha64(&pin) {
-                    return Err(fs_ops::make_err(b"ERR MalformedLockfile: rattle_toolchain_sha256 must be 64-char lowercase hex\n"));
+                    return Err(fs_ops::make_err(b"ERR MalformedLockfile: rattle_toolchain_sha256 must be quoted 64-char lowercase hex\n"));
                 }
                 return Ok(Some(pin));
             }
@@ -901,8 +907,9 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
     // Per-crate alias -> resolved target dir (so aliased path deps map to actual target [package].name)
     let mut dep_alias_dirs: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
     let mut crate_dirs: Vec<Vec<u8>> = Vec::new();
+    let mut crate_under_ws: Vec<bool> = Vec::new();
     let mut visited_dirs: Vec<Vec<u8>> = Vec::new();
-    let mut queue: Vec<Vec<u8>> = Vec::new();
+    let mut queue: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
     let mut root_copy: Vec<u8> = Vec::new();
     scales_core::push_bytes(&mut root_copy, ws_root);
@@ -914,18 +921,21 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
         crates.push(c);
         dep_names.push(root_parsed.dep_names[i0].clone());
         crate_dirs.push(root_copy.clone());
+        crate_under_ws.push(true);
         let mut alias_map: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut dp: usize = 0;
         while dp < root_parsed.dep_paths[i0].len() {
             let rel_dep = &root_parsed.dep_paths[i0][dp].1;
-            if rel_dep.len() == 0 || rel_dep[0] == 47 {
-                return Err(fs_ops::make_err(b"ERR UnsafeDepPath: absolute or empty dependency path forbidden\n"));
-            }
-            let dep_dir = fs_ops::join_posix_path(ws_root, rel_dep);
-            alias_map.push((root_parsed.dep_paths[i0][dp].0.clone(), dep_dir.clone()));
-            if !bytes_in_vec_list(&visited_dirs, &dep_dir) {
-                visited_dirs.push(dep_dir.clone());
-                queue.push(dep_dir);
+            let (dep_dir, dep_rel_ws) = fs_ops::verify_rel_dir_no_symlink(ws_root, rel_dep)?;
+            let norm_dep_dir = if dep_rel_ws.len() > 0 {
+                fs_ops::join_posix_path(ws_root, &dep_rel_ws)
+            } else {
+                root_copy.clone()
+            };
+            alias_map.push((root_parsed.dep_paths[i0][dp].0.clone(), norm_dep_dir.clone()));
+            if !bytes_in_vec_list(&visited_dirs, &norm_dep_dir) {
+                visited_dirs.push(norm_dep_dir.clone());
+                queue.push((dep_dir, dep_rel_ws));
             }
             dp += 1;
         }
@@ -935,41 +945,74 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
 
     let mut q_idx: usize = 0;
     while q_idx < queue.len() {
-        let dep_dir = queue[q_idx].clone();
+        let dep_dir = queue[q_idx].0.clone();
+        let dep_rel_ws = queue[q_idx].1.clone();
         q_idx += 1;
         if crates.len() >= MAX_LOCAL_CRATES {
             return Err(fs_ops::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
         }
-        // Reject symlinked dependency directory via walk_workspace_files / lstat before reading manifest
         let dep_manifest_path = fs_ops::join_posix_path(&dep_dir, b"Scales.toml");
         let dep_bytes = fs_ops::safe_read_regular_file(&dep_manifest_path, MAX_MANIFEST_BYTES)?;
         let dep_lines = split_lines(&dep_bytes);
         let parsed = parse_manifest_lines(&dep_lines)?;
         // NEVER merge parsed.allowed_axioms or parsed.allow_unproved from transitive dependencies!
+        let norm_this_dir = if dep_rel_ws.len() > 0 {
+            fs_ops::join_posix_path(ws_root, &dep_rel_ws)
+        } else {
+            root_copy.clone()
+        };
+        let is_under_ws = !scales_core::bytes_eq(&dep_rel_ws, b"..")
+            && !fs_ops::starts_with(&dep_rel_ws, b"../");
         let mut di: usize = 0;
         while di < parsed.crates.len() {
+            if crates.len() >= MAX_LOCAL_CRATES {
+                return Err(fs_ops::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
+            }
             // Always push crates from distinct dep_dirs so scales_core::check_unique_names catches collisions!
             let mut c = clone_crate_info(&parsed.crates[di], crates.len());
-            // Qualify path-dep root_path with <crate_name>/ so emitted plan steps never collide on src/lib.rt
-            if c.root_path.len() > 0 && scales_core::is_safe_rel_path(&c.root_path) {
-                let qualified = fs_ops::join_posix_path(&c.name, &c.root_path);
-                c.root_path = qualified;
+            let mut eff_root: Vec<u8> = Vec::new();
+            if c.root_path.len() > 0 {
+                scales_core::push_bytes(&mut eff_root, &c.root_path);
+            } else if c.is_bin {
+                scales_core::push_bytes(&mut eff_root, b"src/main.rt");
+            } else {
+                scales_core::push_bytes(&mut eff_root, b"src/lib.rt");
             }
+            if !scales_core::is_safe_rel_path(&eff_root) {
+                return Err(fs_ops::make_err(b"ERR InvalidCrateRoot: unsafe dependency crate root\n"));
+            }
+            let real_root_file = fs_ops::join_posix_path(&dep_dir, &eff_root);
+            let _ = fs_ops::safe_read_regular_file(&real_root_file, MAX_SPEC_BYTES)?;
+            // Bind root_path to the true normalized relative path from ws_root (never a forged <crate_name>/ prefix)
+            c.root_path = if dep_rel_ws.len() > 0 {
+                fs_ops::join_posix_path(&dep_rel_ws, &eff_root)
+            } else {
+                eff_root
+            };
             crates.push(c);
             dep_names.push(parsed.dep_names[di].clone());
-            crate_dirs.push(dep_dir.clone());
+            crate_dirs.push(norm_this_dir.clone());
+            crate_under_ws.push(is_under_ws);
             let mut sub_aliases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             let mut sub: usize = 0;
             while sub < parsed.dep_paths[di].len() {
                 let rel_sub = &parsed.dep_paths[di][sub].1;
-                if rel_sub.len() == 0 || rel_sub[0] == 47 {
-                    return Err(fs_ops::make_err(b"ERR UnsafeDepPath: absolute or empty dependency path forbidden\n"));
-                }
-                let next_dir = fs_ops::join_posix_path(&dep_dir, rel_sub);
-                sub_aliases.push((parsed.dep_paths[di][sub].0.clone(), next_dir.clone()));
-                if !bytes_in_vec_list(&visited_dirs, &next_dir) {
-                    visited_dirs.push(next_dir.clone());
-                    queue.push(next_dir);
+                let (next_dir, next_rel_from_dep) = fs_ops::verify_rel_dir_no_symlink(&dep_dir, rel_sub)?;
+                let combined_rel = if dep_rel_ws.len() > 0 {
+                    fs_ops::join_posix_path(&dep_rel_ws, &next_rel_from_dep)
+                } else {
+                    next_rel_from_dep
+                };
+                let (_, next_rel_ws) = fs_ops::verify_rel_dir_no_symlink(ws_root, &combined_rel)?;
+                let norm_next_dir = if next_rel_ws.len() > 0 {
+                    fs_ops::join_posix_path(ws_root, &next_rel_ws)
+                } else {
+                    root_copy.clone()
+                };
+                sub_aliases.push((parsed.dep_paths[di][sub].0.clone(), norm_next_dir.clone()));
+                if !bytes_in_vec_list(&visited_dirs, &norm_next_dir) {
+                    visited_dirs.push(norm_next_dir.clone());
+                    queue.push((next_dir, next_rel_ws));
                 }
                 sub += 1;
             }
@@ -1007,6 +1050,33 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
                 }
             }
             fi += 1;
+        }
+        // Only walk external path-dep crate_dirs outside ws_root (in-workspace subdirs were already walked above)
+        let mut ci_ext: usize = 0;
+        while ci_ext < crates.len() {
+            if !crate_under_ws[ci_ext] {
+                let ext_files = fs_ops::walk_workspace_files(&crate_dirs[ci_ext])?;
+                let mut ef: usize = 0;
+                while ef < ext_files.len() {
+                    if scales_core::is_forbidden_build_hook(&ext_files[ef]) {
+                        return Err(fs_ops::make_err(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
+                    }
+                    if is_spec_file(&ext_files[ef]) {
+                        let full_spec = fs_ops::join_posix_path(&crate_dirs[ci_ext], &ext_files[ef]);
+                        let spec_bytes = fs_ops::safe_read_regular_file(&full_spec, MAX_SPEC_BYTES)?;
+                        let spec_lines = split_lines(&spec_bytes);
+                        lint_spec_file_lines(&spec_lines)?;
+                        let mut in_bc = false;
+                        let mut sl: usize = 0;
+                        while sl < spec_lines.len() {
+                            push_normalized_tokens(&mut per_crate_tokens[ci_ext], &spec_lines[sl], &mut in_bc);
+                            sl += 1;
+                        }
+                    }
+                    ef += 1;
+                }
+            }
+            ci_ext += 1;
         }
         let mut c1: usize = 0;
         while c1 < crates.len() {
@@ -1074,11 +1144,11 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
                 continue;
             }
             if lock_sec == 5 {
-                let lname = extract_any_string_or_bare_value(&line, b"name");
+                let lname = extract_quoted_value(&line, b"name");
                 if lname.len() > 0 {
                     pending_name = lname;
                 }
-                let lhash = extract_any_string_or_bare_value(&line, b"contract_hash");
+                let lhash = extract_quoted_value(&line, b"contract_hash");
                 if lhash.len() > 0 {
                     pending_hash = lhash;
                 }
@@ -1188,15 +1258,15 @@ fn spawn_allowlisted(
     {
         return Err(fs_ops::make_err(b"ERR UnsafeMemLimit: mem-limit-mb out of safe bounds\n"));
     }
-    if let Some(pin) = expected_sha256 {
-        if !is_hex_sha64(pin) {
-            return Err(fs_ops::make_err(b"ERR InvalidSha256Pin: expected 64-char lowercase hex SHA-256\n"));
+    let pin_bytes: &[u8] = match expected_sha256 {
+        Some(pin) => {
+            if !is_hex_sha64(pin) {
+                return Err(fs_ops::make_err(b"ERR InvalidSha256Pin: expected 64-char lowercase hex SHA-256\n"));
+            }
+            pin
         }
-        let actual = fs_ops::hash_path_sha256_hex(exe)?;
-        if !scales_core::bytes_eq(&actual, pin) {
-            return Err(fs_ops::make_err(b"ERR ToolchainSha256Mismatch: binary digest does not match pinned SHA-256\n"));
-        }
-    }
+        None => b"",
+    };
     let mut blob: Vec<u8> = Vec::new();
     scales_core::push_bytes(&mut blob, exe);
     blob.push(0);
@@ -1214,7 +1284,10 @@ fn spawn_allowlisted(
         i += 1;
     }
     let argc = 1 + extra_args.len();
-    let rc = scales_spawn_wait(exe, &blob, argc, mem_limit_bytes);
+    let rc = scales_spawn_wait(exe, &blob, argc, mem_limit_bytes, pin_bytes);
+    if rc == -17 {
+        return Err(fs_ops::make_err(b"ERR ToolchainSha256Mismatch: sealed ELF digest does not match pinned SHA-256\n"));
+    }
     if rc < 0 {
         return Err(fs_ops::make_err(b"ERR SpawnRejected: C spawn_shim rejected or failed to execute ELF binary\n"));
     }
@@ -1371,11 +1444,14 @@ fn main() -> u8 {
                 let steps = scales_core::emit_verified_plan(&ws.crates, &ws.order, proved);
                 let mut s: usize = 0;
                 while s < steps.len() {
-                    let _ = fs_ops::write_stdout(&steps[s].payload);
-                    let _ = fs_ops::write_stdout(b"\n");
+                    if !fs_ops::write_stdout(&steps[s].payload) || !fs_ops::write_stdout(b"\n") {
+                        return 1;
+                    }
                     s += 1;
                 }
-                let _ = fs_ops::write_stdout(b"OK\n");
+                if !fs_ops::write_stdout(b"OK\n") {
+                    return 1;
+                }
                 return 0;
             }
             Err(e) => {
@@ -1481,6 +1557,10 @@ fn main() -> u8 {
                 };
                 idx += 2;
             } else if scales_core::bytes_eq(&raw_args[idx], b"--sha256") {
+                if sha_pin.is_some() {
+                    let _ = fs_ops::write_stderr(b"ERR InvalidArg: --sha256 and --lock are mutually exclusive\n");
+                    return 2;
+                }
                 if idx + 1 >= raw_args.len() {
                     let _ = fs_ops::write_stderr(b"ERR InvalidArg: --sha256 requires a 64-hex digest\n");
                     return 2;
@@ -1488,6 +1568,10 @@ fn main() -> u8 {
                 sha_pin = Some(raw_args[idx + 1].clone());
                 idx += 2;
             } else if scales_core::bytes_eq(&raw_args[idx], b"--lock") {
+                if sha_pin.is_some() {
+                    let _ = fs_ops::write_stderr(b"ERR InvalidArg: --sha256 and --lock are mutually exclusive\n");
+                    return 2;
+                }
                 if idx + 1 >= raw_args.len() {
                     let _ = fs_ops::write_stderr(b"ERR InvalidArg: --lock requires a Scales.lock path\n");
                     return 2;

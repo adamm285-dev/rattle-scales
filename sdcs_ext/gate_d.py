@@ -7,10 +7,14 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from runner.os_layer import _is_symlink_or_junction
 from runner.workspace_intel import find_lemma_hints_for_log
 
 GOAL_RE = re.compile(r"^\s*goal\s+([^\s:]+)\s*:?(.*)$")
-ERROR_RE = re.compile(r"^(error(?:\[[^\]]+\])?:.*)$")
+ERROR_RE = re.compile(
+    r"^((?:[^\n:]+:\d+(?::\d+)?:\s*)?error(?:\[[^\]]+\])?\s*:.*|.*\b(?:Killed|Segmentation fault|Aborted|Bus error|FATAL|panicked at|has overflowed its stack|Out of memory|OOM|memory allocation of \d+ bytes failed|terminate called|std::bad_alloc|SIGSEGV|SIGABRT|SIGKILL)\b.*)$",
+    re.IGNORECASE,
+)
 COUNTEREX_RE = re.compile(r"(?:counterexample|falsified|breaks? with)\s*:?\s*(.+)$", re.IGNORECASE)
 MISSING_RE = re.compile(r"(?:missing|does not follow|unsolved)\s*:?\s*(.+)$", re.IGNORECASE)
 LOOP_FIELD_RE = re.compile(r"\b(?:loop-[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9_]*-end|(?:now|old)\.[A-Za-z_][A-Za-z0-9_?'\-]*)\b")
@@ -114,20 +118,50 @@ class DistilledReport:
         return "\n".join(lines)
 
 
+def _validate_archive_path(archive_path: Path, workspace_dir: Path | None = None) -> None:
+    """Reject symlinks or Windows junctions at the archive leaf or any ancestor beneath the base directory."""
+    norm = Path(archive_path)
+    if _is_symlink_or_junction(norm):
+        raise ValueError(f"scales audit: refusing symlink or junction archive path: {archive_path}")
+    base = workspace_dir if workspace_dir is not None else Path.cwd()
+    cur = norm.parent
+    checked: set[Path] = set()
+    # Walk upward checking parent dirs up to base (or up to 6 levels for absolute paths outside base)
+    for _ in range(16):
+        if cur in checked or cur == cur.parent:
+            break
+        checked.add(cur)
+        if _is_symlink_or_junction(cur):
+            raise ValueError(f"scales audit: refusing symlink or junction archive parent directory: {cur}")
+        if cur == base:
+            break
+        cur = cur.parent
+
+
 def distill_antt_log(
     raw_log: str,
     archive_path: Path,
     workspace_dir: Path | None = None,
+    *,
+    exit_code: int | None = None,
 ) -> DistilledReport:
     """Archive 100% of raw AnTT output to disk and emit a compact structured schema with decoded goals and hints."""
+    _validate_archive_path(archive_path, workspace_dir=workspace_dir)
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    archive_path.write_text(raw_log, encoding="utf-8")
+    if _is_symlink_or_junction(archive_path.parent) or _is_symlink_or_junction(archive_path):
+        raise ValueError(f"scales audit: refusing symlink or junction archive destination: {archive_path}")
+    archive_path.write_text(raw_log, encoding="utf-8", newline="\n")
 
     errors: list[str] = []
     goals: list[str] = []
     decoded_goals: list[str] = []
     missing: list[str] = []
     counterexamples: list[str] = []
+
+    if exit_code is not None and exit_code != 0:
+        errors.append(f"prover exited with non-zero status {exit_code}")
+    if not raw_log.strip():
+        errors.append("empty prover log (refusing fail-open PASS)")
 
     for line in raw_log.split("\n"):
         clean_line = line.rstrip("\r")
@@ -144,7 +178,7 @@ def distill_antt_log(
         if m := MISSING_RE.search(clean_line):
             missing.append(m.group(1).strip())
 
-    status = "PASS" if not errors and not goals else "FAIL"
+    status = "PASS" if (raw_log.strip() and not errors and not goals and not counterexamples and not missing) else "FAIL"
     loop_fields = _extract_loop_record_fields(raw_log) if status == "FAIL" else []
     tactic_hints = _derive_tactic_hints(raw_log) if status == "FAIL" else []
     hints = (

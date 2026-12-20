@@ -9,7 +9,11 @@ import shlex
 import sys
 from pathlib import Path
 
-from runner.workspace_intel import _strip_and_inspect_rt_source
+from runner.os_layer import _is_symlink_or_junction
+from runner.workspace_intel import (
+    _attr_enables_rust_dialect,
+    _strip_and_inspect_rt_source,
+)
 from sdcs_ext.gate_d import distill_antt_log
 from sdcs_ext.mutate import run_mutation_audit
 from sdcs_ext.red_audit import (
@@ -19,15 +23,18 @@ from sdcs_ext.red_audit import (
 )
 
 MAX_AUDIT_FILE_BYTES = 2 * 1024 * 1024
-VACUOUS_EQ_RE = re.compile(r"=\s*\(*\s*⊤\s*\)*\s*$")
+VACUOUS_EQ_RE = re.compile(r"=\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*$")
 VACUOUS_BRACE_RE = re.compile(r"\{\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*\}")
 VACUOUS_BOT_REQ_RE = re.compile(r"\brequires\s*\{\s*\(*\s*⊥\s*\)*\s*\}")
 MULTILINE_VACUOUS_BLOCK_RE = re.compile(
     r"\b(?:ensures(?:\s+(?:ok|err))?|requires)\s*\{\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*\}",
     re.DOTALL,
 )
-MULTILINE_VACUOUS_EQ_RE = re.compile(r"=\s*\n\s*\(*\s*⊤\s*\)*\s*(?:\n|$)")
-SHADOW_RE = re.compile(r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)(?:\s*\(\s*|\s+)([A-Z][A-Z0-9_]+)(?![A-Za-z0-9_.:])")
+MULTILINE_VACUOUS_EQ_RE = re.compile(r"=\s*\n\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*(?:\n|$)")
+SHADOW_UNPAREN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+([A-Z][A-Z0-9_]+)(?![A-Za-z0-9_.:])")
+SHADOW_BIND_PAREN_RE = re.compile(
+    r"(?:(?:\blet|\bif\s+let)\s+[^=\n]*|^\s*\|?\s*|=>\s*|\bmatch\b[^;\n]*)(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s*\(\s*([A-Z][A-Z0-9_]+)\s*\)"
+)
 PATTERN_TRAP_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+([0-9]+(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)|-[0-9]+)"
 )
@@ -35,39 +42,102 @@ PATTERN_PATH_ARM_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+([A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*)[^;\n]*↦"
 )
 PATTERN_QUOTED_TRAP_RE = re.compile(r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+(?:'[^'\n]*'|\"[^\"\n]*\")")
-UNSAFE_EXTERN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:unsafe\s*\{|extern\s+\")")
-OOM_ESCAPE_RE = re.compile(r"\b(?:from_elem\s*\([^)]*,\s*(?:!0|usize::MAX)\s*\)|out_of_memory\s*\(\s*\))")
+UNSAFE_BLOCK_RE = re.compile(r"(?<![A-Za-z0-9_])unsafe\s*\{")
+EXTERN_ABI_RE = re.compile(r"(?<![A-Za-z0-9_])extern\s+\"")
+OOM_ESCAPE_RE = re.compile(r"\b(?:from_elem\s*\([^)]*,\s*(?:!0(?:usize)?|usize::MAX)\s*\)|out_of_memory\s*\(\s*\))")
 CLAUSE_HEAD_RE = re.compile(r"\b(requires|ensures|always|spec)(?:\s+(ok|err|io))?\s*\{")
-FN_HEADER_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\(")
-SPACELESS_OP_RE = re.compile(r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*\+[0-9]|[0-9]\+[A-Za-z_]|[A-Za-z_][A-Za-z0-9_]*∷\[)")
+FN_KEYWORD_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
+SPACELESS_OP_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*\+[A-Za-z0-9_]+|[0-9]+\+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*∷\[)"
+)
 _OPAQUE_TYPE_NAMES = (
     r"Cell|RefCell|OnceCell|OnceLock|LazyCell|LazyLock|Mutex|RwLock|UnsafeCell|MaybeUninit|Weak|Waker|"
     r"Atomic(?:Bool|I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|Ptr)"
 )
 OPAQUE_EQ_RE = re.compile(rf"\b(?:{_OPAQUE_TYPE_NAMES})\b[^;\n]*≡|≡[^;\n]*\b(?:{_OPAQUE_TYPE_NAMES})\b")
-OPAQUE_PARAM_RE = re.compile(
-    rf"\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s+)?(?:mut\s+)?)?(?:(?:[A-Za-z_][A-Za-z0-9_]*::)+)?(?:{_OPAQUE_TYPE_NAMES})\b"
+OPAQUE_TYPE_RE = re.compile(rf"\b(?:{_OPAQUE_TYPE_NAMES})\b")
+CLOSURE_MACRO_CONTRACT_RE = re.compile(
+    r"\b[A-Za-z_][A-Za-z0-9_]*!\s*[\(\[\{][^\)\]\}]*\|[^|]*\|[^\)\]\}]*\b(?:spec|requires|ensures)\s*\{",
+    re.DOTALL,
 )
-CLOSURE_MACRO_CONTRACT_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*!\s*\([^)]*\|[^|]*\|[^)]*\b(?:spec|requires|ensures)\s*\{", re.DOTALL)
-MIXED_SCRIPT_TOKEN_RE = re.compile(r"\b(?=[A-Za-z0-9_\u0370-\u03ff\u0400-\u04ff]*[A-Za-z])(?=[A-Za-z0-9_\u0370-\u03ff\u0400-\u04ff]*[\u0370-\u03ff\u0400-\u04ff])[A-Za-z0-9_\u0370-\u03ff\u0400-\u04ff]+\b")
+_GREEK_CONFUSABLES = "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧο"
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04ff]")
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_IDENT_SCRIPT_RE = re.compile(r"\b[A-Za-z0-9_\u0370-\u03ff\u0400-\u04ff]+\b")
 ANTT_HOLE_RE = re.compile(r"(?<![A-Za-z0-9_])\?(?![A-Za-z0-9_])")
 ANTT_TAB_DASH_RE = re.compile(r"[\t\u00a0]--")
-RUST_DIALECT_RE = re.compile(r"#!\s*\[\s*(?:r#)?dialect\s*\(\s*(?:r#)?Rust\s*\)\s*\]")
+ATTR_BLOCK_RE = re.compile(r"#!?\s*\[([^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*)\]")
+PROPHECY_NEW_RE = re.compile(r"\.new\b")
+PROPHECY_SAFE_IMP_RE = re.compile(r"\.(?:old|post)\b[^;\n×]*(?:→|->)[^;\n×]*\.new\b")
 CI_NEGATED_RE = re.compile(
-    r"(?i)\b(?:no|0|zero|without|none)\s+(?:confirmed\s+)?(?:critical|high)(?:\s*(?:or|/|and)\s*(?:critical|high))?\b"
+    r"(?i)(?:\b(?:no|0|zero|without|none)\s+(?:confirmed\s+)?(?:critical|high)(?:-severity)?(?:\s*(?:or|/|and)\s*(?:critical|high)(?:-severity)?)?\b|\b(?:critical|high)(?:-severity)?\s*[:=]\s*(?:0|zero|none|no)\b)"
 )
+CI_POSITIVE_COUNT_RE = re.compile(
+    r"(?i)(?:^|[\s(,\[])([1-9]\d*)\s+(?:confirmed\s+)?(?:critical|high)(?:-severity)?\b"
+)
+CI_HEADING_CAPS_RE = re.compile(r"^\s*(?:CRITICAL|HIGH)\s+")
 CI_SEVERITY_HIT_RE = re.compile(
-    r"(?i)(?:^\s*(?:[-*#>]+\s*)?(?:\*\*)?(?:\[(?:CRITICAL|HIGH)\]|(?:severity\s*:\s*|finding[^:\n]*:\s*)?(?:CRITICAL|HIGH)\b\s*[:\-\]])|\bseverity\s*:\s*(?:\*\*)?(?:CRITICAL|HIGH)\b|\[(?:CRITICAL|HIGH)\])"
+    r"(?i)(?:^\s*(?:critical|high)\b\s*[:\-\]]|\b(?:severity|risk|finding[^:=\n]*)\s*[:=]\s*(?:critical|high)\b|\[(?:critical|high)\]|\((?:critical|high)\)|\b(?:critical|high)\s*:|\s-\s*(?:critical|high)\b)"
 )
 
 
 def _read_bounded_audit_file(path: Path) -> str:
-    if path.is_symlink():
-        raise ValueError(f"scales audit: refusing symlink input: {path}")
+    if _is_symlink_or_junction(path):
+        raise ValueError(f"scales audit: refusing symlink or junction input: {path}")
     size = path.stat().st_size
     if size > MAX_AUDIT_FILE_BYTES:
         raise ValueError(f"scales audit: input file exceeds {MAX_AUDIT_FILE_BYTES} bytes: {path}")
     return path.read_text(encoding="utf-8")
+
+
+def _strip_rt_comments_keep_strings(text: str) -> str:
+    """Strip // and nested /* ... */ comments while keeping string literals intact (for extern \"C\" checks)."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and text[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                else:
+                    out.append("\n" if text[i] == "\n" else " ")
+                    i += 1
+            continue
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _strip_antt_comments(spec_text: str) -> str:
@@ -153,25 +223,95 @@ def _iter_balanced_clauses(text: str) -> list[tuple[str, str, str, int]]:
 
 
 def _extract_fn_spans(text: str) -> list[tuple[str, str, int, int]]:
-    """Return (fn_name, params_text, header_start, next_fn_start) for scoping per-function opaque params and IO clauses."""
-    matches = list(FN_HEADER_RE.finditer(text))
-    spans: list[tuple[str, str, int, int]] = []
+    """Return (fn_name, params_text, header_start, next_fn_start) handling nested generics and Fn(...) -> T bounds."""
     n = len(text)
-    for idx, m in enumerate(matches):
+    parsed: list[tuple[str, str, int]] = []
+    for m in FN_KEYWORD_RE.finditer(text):
         fn_name = m.group(1)
-        paren_open = m.end() - 1
-        depth = 1
+        pos = m.end()
+        while pos < n and text[pos].isspace():
+            pos += 1
+        if pos < n and text[pos] == "<":
+            gdepth = 1
+            pos += 1
+            while pos < n and gdepth > 0:
+                if text[pos] == "-" and pos + 1 < n and text[pos + 1] == ">":
+                    pos += 2
+                    continue
+                if text[pos] == "<":
+                    gdepth += 1
+                elif text[pos] == ">":
+                    gdepth -= 1
+                pos += 1
+            while pos < n and text[pos].isspace():
+                pos += 1
+        if pos >= n or text[pos] != "(":
+            continue
+        paren_open = pos
+        pdepth = 1
         k = paren_open + 1
-        while k < n and depth > 0:
+        while k < n and pdepth > 0:
             if text[k] == "(":
-                depth += 1
+                pdepth += 1
             elif text[k] == ")":
-                depth -= 1
+                pdepth -= 1
             k += 1
-        params_text = text[paren_open + 1 : k - 1] if depth == 0 else ""
-        end_pos = matches[idx + 1].start() if idx + 1 < len(matches) else n
-        spans.append((fn_name, params_text, m.start(), end_pos))
+        params_text = text[paren_open + 1 : k - 1] if pdepth == 0 else ""
+        parsed.append((fn_name, params_text, m.start()))
+    spans: list[tuple[str, str, int, int]] = []
+    for idx, (fn_name, params_text, start) in enumerate(parsed):
+        end_pos = parsed[idx + 1][2] if idx + 1 < len(parsed) else n
+        spans.append((fn_name, params_text, start, end_pos))
     return spans
+
+
+def _extract_opaque_param_names(params_text: str) -> set[str]:
+    """Split a function parameter list at top-level commas and extract params whose type mentions an opaque wrapper."""
+    names: set[str] = set()
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in params_text:
+        if ch in "(<[":
+            depth += 1
+        elif ch in ")>]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    for part in parts:
+        if ":" not in part:
+            continue
+        lhs, rhs = part.split(":", 1)
+        if not OPAQUE_TYPE_RE.search(rhs):
+            continue
+        m_name = re.search(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*$", lhs.strip())
+        if m_name and m_name.group(1) not in ("mut", "ref"):
+            names.add(m_name.group(1))
+    return names
+
+
+def _is_homoglyph_token(tok: str) -> bool:
+    has_latin = bool(_LATIN_RE.search(tok))
+    has_cyrillic = bool(_CYRILLIC_RE.search(tok))
+    if has_cyrillic:
+        return True
+    if has_latin and any(ch in _GREEK_CONFUSABLES for ch in tok):
+        return True
+    return False
+
+
+def _has_unsafe_prophecy_in_requires(body: str) -> bool:
+    for conjunct in re.split(r"[×;\n]|&&", body):
+        if not PROPHECY_NEW_RE.search(conjunct):
+            continue
+        if not PROPHECY_SAFE_IMP_RE.search(conjunct):
+            return True
+    return False
 
 
 def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
@@ -183,10 +323,22 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
         findings.append(f"LEXER_SECURITY: {err}")
 
     raw_lines = [ln.rstrip("\r") for ln in spec_text.split("\n")]
+    comment_only_lines = (
+        [ln.rstrip("\r") for ln in _strip_rt_comments_keep_strings(spec_text).split("\n")]
+        if not is_antt
+        else []
+    )
     for idx, code in enumerate(cleaned_lines, 1):
-        if VACUOUS_EQ_RE.search(code) or VACUOUS_BRACE_RE.search(code) or VACUOUS_BOT_REQ_RE.search(code):
+        code_no_antt_c = _strip_antt_comments(code)
+        if (
+            VACUOUS_EQ_RE.search(code_no_antt_c)
+            or VACUOUS_BRACE_RE.search(code_no_antt_c)
+            or VACUOUS_BOT_REQ_RE.search(code_no_antt_c)
+        ):
             findings.append(f"VACUOUS_SPEC line {idx}: vacuous ⊤ postcondition or ⊥ precondition detected")
-        for m in SHADOW_RE.finditer(code):
+        for m in SHADOW_UNPAREN_RE.finditer(code):
+            findings.append(f"PATTERN_SHADOW line {idx}: unqualified uppercase binding `{m.group(1)}`")
+        for m in SHADOW_BIND_PAREN_RE.finditer(code):
             findings.append(f"PATTERN_SHADOW line {idx}: unqualified uppercase binding `{m.group(1)}`")
         for m in PATTERN_TRAP_RE.finditer(code):
             findings.append(f"PATTERN_BINDER_TRAP line {idx}: literal pattern `{m.group(1)}` binds instead of matching")
@@ -196,23 +348,33 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
             r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+", code
         ):
             findings.append(f"PATTERN_BINDER_TRAP line {idx}: quoted char/string literal after Some/Ok/Err binds instead of matching")
-        if not is_antt and UNSAFE_EXTERN_RE.search(code):
+        if not is_antt and (
+            UNSAFE_BLOCK_RE.search(code)
+            or (idx - 1 < len(comment_only_lines) and EXTERN_ABI_RE.search(comment_only_lines[idx - 1]))
+        ):
             findings.append(f"UNSAFE_OR_EXTERN line {idx}: raw unsafe/extern block detected")
-        if not is_antt and RUST_DIALECT_RE.search(code):
-            findings.append(f"AMBIENT_UNCONFINED line {idx}: #![dialect(Rust)] makes unmarked functions unconfined by default")
+        if not is_antt:
+            for attr_m in ATTR_BLOCK_RE.finditer(code):
+                if _attr_enables_rust_dialect(attr_m.group(1)):
+                    findings.append(f"AMBIENT_UNCONFINED line {idx}: dialect(Rust) makes unmarked functions unconfined by default")
+                    break
         if not is_antt and OOM_ESCAPE_RE.search(code):
             findings.append(f"OOM_ESCAPE line {idx}: forced OOM/abort call bypasses postcondition verification")
         if is_antt and OPAQUE_EQ_RE.search(code):
             findings.append(f"OPAQUE_EQUALITY line {idx}: propositional ≡ on interior-mutable/opaque type is vacuous")
-        for m in MIXED_SCRIPT_TOKEN_RE.finditer(code):
-            findings.append(f"MIXED_SCRIPT_HOMOGLYPH line {idx}: mixed Latin/Cyrillic/Greek identifier `{m.group(0)}`")
+        if is_antt and SPACELESS_OP_RE.search(code):
+            findings.append(f"SPACELESS_CONTRACT_OP line {idx}: unspaced operator (`n+1`/`n+m` or `x∷[]`) parses as a single identifier")
+        for m in _IDENT_SCRIPT_RE.finditer(code):
+            if _is_homoglyph_token(m.group(0)):
+                findings.append(f"MIXED_SCRIPT_HOMOGLYPH line {idx}: confusable Cyrillic/Greek homoglyph identifier `{m.group(0)}`")
         if is_antt and ANTT_HOLE_RE.search(code):
             findings.append(f"PROOF_HOLE_PRESENT line {idx}: unresolved AnTT `?` proof hole detected")
         if is_antt and ANTT_TAB_DASH_RE.search(raw_lines[idx - 1] if idx - 1 < len(raw_lines) else ""):
             findings.append(f"ANTT_TAB_DASH_TRAP line {idx}: tab/NBSP before `--` is parsed as code, not an AnTT comment")
 
     joined = "\n".join(cleaned_lines)
-    if (MULTILINE_VACUOUS_BLOCK_RE.search(joined) or MULTILINE_VACUOUS_EQ_RE.search(joined)) and not any(
+    joined_no_antt_c = _strip_antt_comments(joined)
+    if (MULTILINE_VACUOUS_BLOCK_RE.search(joined_no_antt_c) or MULTILINE_VACUOUS_EQ_RE.search(joined_no_antt_c)) and not any(
         f.startswith("VACUOUS_SPEC") for f in findings
     ):
         findings.append("VACUOUS_SPEC multiline: vacuous multi-line `= ⊤` or `ensures/requires { ⊤ }` block detected")
@@ -225,19 +387,17 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
         def _owner_fn(offset: int) -> tuple[str, set[str]]:
             for fn_name, params_text, start, end in fn_spans:
                 if start <= offset < end:
-                    return fn_name, {m.group(1) for m in OPAQUE_PARAM_RE.finditer(params_text)}
+                    return fn_name, _extract_opaque_param_names(params_text)
             return "", set()
 
         for kind, qual, body, start_off in _iter_balanced_clauses(joined):
             owner_name, owner_opaque = _owner_fn(start_off)
-            if kind == "requires" and ".new" in body and not (
-                (".old" in body or ".post" in body) and ("→" in body or "->" in body)
-            ):
+            if kind == "requires" and _has_unsafe_prophecy_in_requires(body):
                 findings.append("PROPHECY_IN_PRECONDITION: `.new` borrow-end value inside `requires` makes contract vacuous")
             if "--" in body:
                 findings.append("INLINE_CLAUSE_TRUNCATION: `--` inside Rattle contract block truncates remainder of clause")
             if SPACELESS_OP_RE.search(body):
-                findings.append("SPACELESS_CONTRACT_OP: unspaced operator (`n+1` or `x∷[]`) in contract parses as a single identifier")
+                findings.append("SPACELESS_CONTRACT_OP: unspaced operator (`n+1`/`n+m` or `x∷[]`) in contract parses as a single identifier")
             if OPAQUE_EQ_RE.search(body):
                 findings.append("OPAQUE_EQUALITY: propositional ≡ on interior-mutable/opaque type inside contract is vacuous")
             for pname in sorted(owner_opaque):
@@ -263,15 +423,48 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
     return findings
 
 
+def _strip_md_clause_noise(clause: str) -> str:
+    cleaned = clause.strip()
+    cleaned = re.sub(r"^(?:[#>*-]+|\d+[.)])\s*", "", cleaned)
+    cleaned = cleaned.replace("**", "").replace("__", "").replace("`", "")
+    return cleaned.strip()
+
+
 def verdict_has_high_or_critical(verdict_text: str | None) -> bool:
-    """Return True only on non-negated CRITICAL/HIGH severity findings (ignores 'No CRITICAL or HIGH issues')."""
+    """Return True on non-negated CRITICAL/HIGH severity findings across prose, Markdown, tables, or JSON."""
     if not verdict_text:
         return False
-    for line in verdict_text.splitlines():
-        if CI_NEGATED_RE.search(line):
-            continue
-        if CI_SEVERITY_HIT_RE.search(line):
-            return True
+    stripped = verdict_text.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        try:
+            obj = json.loads(stripped)
+            stack = [obj]
+            while stack:
+                cur = stack.pop()
+                if isinstance(cur, dict):
+                    sev = cur.get("severity")
+                    if isinstance(sev, str) and sev.strip().upper() in ("CRITICAL", "HIGH"):
+                        return True
+                    stack.extend(cur.values())
+                elif isinstance(cur, list):
+                    stack.extend(cur)
+        except json.JSONDecodeError:
+            pass
+    for raw_line in verdict_text.splitlines():
+        # Split Markdown table cells and sentence/comma clauses so negation in one clause never masks a finding in another
+        segments = [seg for cell in raw_line.split("|") for seg in re.split(r"(?<=[.!?])\s+|;\s+|,\s+", cell)]
+        for seg in segments:
+            clause = _strip_md_clause_noise(seg)
+            if not clause:
+                continue
+            # Strip negated phrases rather than discarding the whole clause (so "[HIGH] bug, no critical issues" still triggers)
+            clause = CI_NEGATED_RE.sub(" ", clause).strip()
+            if not clause:
+                continue
+            if re.fullmatch(r"(?i)(?:critical|high)", clause):
+                return True
+            if CI_POSITIVE_COUNT_RE.search(clause) or CI_HEADING_CAPS_RE.search(clause) or CI_SEVERITY_HIT_RE.search(clause):
+                return True
     return False
 
 
@@ -286,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cache-target", default="build/audit.theorem.cache", help="Validated build/*.cache path to purge per mutant")
     parser.add_argument("--use-wsl", action="store_true", help="Force running --mutate theorem command inside WSL2")
     parser.add_argument("--distill-log", type=Path, help="Run Gate-D AnTT proof-error distiller on a raw log file")
+    parser.add_argument("--exit-code", type=int, default=None, help="Optional prover process exit code for --distill-log")
     parser.add_argument("--archive-log", type=Path, default=Path("build/antt_raw.log"), help="Archive destination for --distill-log")
     parser.add_argument("--workspace", type=Path, default=None, help="Workspace root for Gate-D lemma auto-hints")
     parser.add_argument("--ci-endpoint", default="", help="Optional headless CI OpenAI-compatible URL")
@@ -303,7 +497,11 @@ def main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 2
         ws_dir = args.workspace if args.workspace is not None else Path.cwd()
-        report = distill_antt_log(raw_log, args.archive_log, workspace_dir=ws_dir)
+        try:
+            report = distill_antt_log(raw_log, args.archive_log, workspace_dir=ws_dir, exit_code=args.exit_code)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         print(report.to_json() if args.as_json else report.to_agent_summary())
         return 0 if report.status == "PASS" else 1
 
@@ -324,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
     layer_a_findings = scan_layer_a(spec_text, filename=str(args.spec))
 
     surviving_mutants: list[str] = []
+    mutation_failed_closed = False
     if args.mutate:
         if not args.theorem_cmd.strip():
             print("scales audit: --mutate requires --theorem-cmd '<rattle theorem ...>'", file=sys.stderr)
@@ -333,10 +532,21 @@ def main(argv: list[str] | None = None) -> int:
             shlex.split(args.theorem_cmd),
             args.cache_target,
             use_wsl=(True if args.use_wsl else None),
+            workspace_root=args.workspace,
         )
+        killed_count = 0
         for r in results:
-            if r.status == "SURVIVED":
+            if r.status == "KILLED":
+                killed_count += 1
+            elif r.status == "SURVIVED":
                 surviving_mutants.append(f"{r.mutant_id} {r.rule} line {r.line_no} (exit={r.exit_code})")
+            elif r.status == "BASELINE_FAILED":
+                mutation_failed_closed = True
+                surviving_mutants.append(f"BASELINE_FAILED (unmutated --theorem-cmd exited {r.exit_code})")
+            else:
+                surviving_mutants.append(f"{r.status}: {r.mutant_id} {r.rule} line {r.line_no} (exit={r.exit_code})")
+        if results and killed_count == 0:
+            mutation_failed_closed = True
 
     packet = build_cold_audit_packet(
         spec_text,
@@ -345,16 +555,26 @@ def main(argv: list[str] | None = None) -> int:
         layer_a_findings=layer_a_findings,
         surviving_mutants=surviving_mutants,
     )
+    if args.agent:
+        packet["agent_compact"] = True
     if args.ci_endpoint:
-        verdict_text = run_ci_endpoint_audit(packet, ci_endpoint=args.ci_endpoint, model=args.model)
+        try:
+            verdict_text = run_ci_endpoint_audit(packet, ci_endpoint=args.ci_endpoint, model=args.model)
+        except (ValueError, TypeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         print(verdict_text)
-        return 1 if (verdict_has_high_or_critical(verdict_text) or layer_a_findings or surviving_mutants) else 0
+        return (
+            1
+            if (verdict_has_high_or_critical(verdict_text) or layer_a_findings or surviving_mutants or mutation_failed_closed)
+            else 0
+        )
 
     if args.as_json:
         print(json.dumps(packet, indent=2))
     else:
         print(format_cold_audit_markdown(packet))
-    if surviving_mutants or layer_a_findings:
+    if surviving_mutants or layer_a_findings or mutation_failed_closed:
         return 1
     return 0
 

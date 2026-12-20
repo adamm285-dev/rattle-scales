@@ -179,4 +179,6 @@ def run_ci_endpoint_audit(
     if not isinstance(msg, dict):
         raise TypeError("scales audit: CI endpoint JSON response missing message object")
     content = msg.get("content")
-    return "" if content is None else str(content)
+    if content is None or not str(content).strip():
+        raise ValueError("scales audit: CI endpoint returned empty or null verdict content")
+    return str(content)

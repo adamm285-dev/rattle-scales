@@ -73,6 +73,66 @@ def get_cache_dir(
     return home / ".cache" / APP_NAME
 
 
+def resolve_system_binary(
+    name: str,
+    *,
+    env: dict[str, str] | None = None,
+    platform_name: str | None = None,
+) -> str:
+    """Resolve a bare system executable (`wsl`, `docker`, `git`) without searching CWD (prevents Windows CWE-427 hijack)."""
+    if not name or "/" in name or "\\" in name or Path(name).is_absolute():
+        return name
+    env_map = env if env is not None else os.environ
+    plat = platform_name or sys.platform
+    is_win = plat in ("win32", "cygwin", "msys")
+
+    if is_win and name.lower() in ("wsl", "wsl.exe"):
+        sys_root = env_map.get("SystemRoot") or env_map.get("WINDIR") or r"C:\Windows"
+        sys32_wsl = Path(sys_root) / "System32" / "wsl.exe"
+        if sys32_wsl.is_file() and not _is_symlink_or_junction(sys32_wsl):
+            return str(sys32_wsl)
+
+    try:
+        cwd_norm = os.path.normcase(str(Path.cwd().resolve()))
+    except OSError:
+        cwd_norm = ""
+
+    path_sep = ";" if is_win else os.pathsep
+    raw_path = env_map.get("PATH", "")
+    if is_win:
+        # Prefer compiled binaries (.exe/.com) over .bat/.cmd scripts to avoid cmd.exe BatBadBut arg-parsing injection
+        candidates = [name] if Path(name).suffix else [name + ".exe", name + ".com"]
+    else:
+        candidates = [name]
+
+    for entry in raw_path.split(path_sep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned in (".", "./", ".\\"):
+            continue
+        dir_p = Path(cleaned)
+        if not dir_p.is_absolute():
+            continue
+        try:
+            dir_norm = os.path.normcase(str(dir_p.resolve()))
+        except OSError:
+            continue
+        if cwd_norm and dir_norm == cwd_norm:
+            continue
+        for cand_name in candidates:
+            cand = dir_p / cand_name
+            if not cand.is_file():
+                continue
+            try:
+                target_parent = os.path.normcase(str(cand.resolve().parent))
+            except OSError:
+                continue
+            if cwd_norm and target_parent == cwd_norm:
+                continue
+            if is_win or os.access(cand, os.X_OK):
+                return str(cand)
+    raise FileNotFoundError(f"{APP_NAME}: system binary {name!r} not found in safe PATH (excluding CWD)")
+
+
 def _is_symlink_or_junction(path: Path) -> bool:
     """Detect POSIX symlinks AND Windows NTFS junctions / reparse points."""
     if path.is_symlink():
@@ -112,8 +172,6 @@ def _validate_private_dir_security(target: Path, *, allow_missing: bool) -> None
         raise ValueError(f"{APP_NAME}: target directory missing: {target}") from None
     except OSError as exc:
         raise ValueError(f"{APP_NAME}: cannot inspect directory {target}: {exc}") from exc
-    if stat.S_ISLNK(st.st_mode):
-        raise ValueError(f"{APP_NAME}: refusing symlink cache directory: {target}")
     if not stat.S_ISDIR(st.st_mode):
         raise ValueError(f"{APP_NAME}: refusing non-directory cache path: {target}")
     if os.name == "posix" and hasattr(os, "geteuid"):
@@ -162,7 +220,15 @@ def cache_gc(cache_dir: Path | None = None) -> int:
     for child in list(target.iterdir()):
         if child.name == CACHE_MARKER:
             continue
-        if child.is_dir() and not child.is_symlink():
+        if _is_symlink_or_junction(child):
+            if child.is_symlink():
+                child.unlink(missing_ok=True)
+            else:
+                try:
+                    os.rmdir(child)
+                except OSError:
+                    child.unlink(missing_ok=True)
+        elif child.is_dir():
             shutil.rmtree(child)
         else:
             child.unlink(missing_ok=True)
@@ -253,8 +319,9 @@ def fetch_git_rev(
         elif run_fn is None:
             if not (dest / ".git").exists():
                 raise RuntimeError(f"{APP_NAME}: cached checkout missing .git metadata for {rev}")
+            git_bin = resolve_system_binary("git")
             proc = subprocess.run(
-                ["git", *_GIT_SAFE_OPTS, "-C", str(dest), "rev-parse", "HEAD"],
+                [git_bin, *_GIT_SAFE_OPTS, "-C", str(dest), "rev-parse", "HEAD"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -262,7 +329,7 @@ def fetch_git_rev(
             if proc.returncode != 0 or proc.stdout.strip() != rev:
                 raise RuntimeError(f"{APP_NAME}: cached checkout HEAD mismatch for {rev}")
             status_proc = subprocess.run(
-                ["git", *_GIT_SAFE_OPTS, "-C", str(dest), "status", "--porcelain"],
+                [git_bin, *_GIT_SAFE_OPTS, "-C", str(dest), "status", "--porcelain"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -275,16 +342,17 @@ def fetch_git_rev(
         raise ValueError(f"{APP_NAME}: refusing symlink or junction git store directory: {store_dir}")
     store_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp_{rev}_", dir=store_dir))
+    git_exe = "git" if run_fn is not None else resolve_system_binary("git")
     runner = run_fn or (lambda cmd, cwd=None: subprocess.run(cmd, cwd=cwd, check=False).returncode)
     is_local_path = allow_local and (not url.startswith("https://")) and Path(url).exists()
     try:
-        clone_cmd = ["git", *_GIT_SAFE_OPTS]
+        clone_cmd = [git_exe, *_GIT_SAFE_OPTS]
         if not is_local_path:
             clone_cmd.extend(["-c", "protocol.file.allow=never"])
         clone_cmd.extend(["clone", "--no-checkout", "--", url, str(tmp_dir)])
         if runner(clone_cmd, cwd=None) != 0:
             raise RuntimeError(f"{APP_NAME}: git clone failed for {url}")
-        checkout_cmd = ["git", *_GIT_SAFE_OPTS, "checkout", "--detach", rev]
+        checkout_cmd = [git_exe, *_GIT_SAFE_OPTS, "checkout", "--detach", rev]
         if runner(checkout_cmd, cwd=tmp_dir) != 0:
             raise RuntimeError(f"{APP_NAME}: git checkout failed for {rev}")
         if expected_tree_hash:

@@ -34,4 +34,4 @@ scales-native purge-plan [workspace_dir] [--unproved]
 scales-native exec [--mem-limit-mb <MB>] [--sha256 <64hex> | --lock <Scales.lock>] <abs_rattle_or_antt_core_elf> [args...]
 ```
 
-Windows (WSL2) and macOS (Docker) continue to use the cross-platform Python `runner/` bridge.
+Windows (WSL2) and macOS (Docker) continue to use the cross-platform Python `runner/` bridge. Note: `scales-native` enforces `scales_core::is_safe_rel_path` on all dependency roots (in-workspace relative path dependencies only; sibling `../` path escapes are rejected fail-closed).

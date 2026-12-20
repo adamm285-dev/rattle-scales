@@ -19,12 +19,14 @@ from runner.os_layer import (
     APP_NAME,
     DEFAULT_WSL_DISTRO,
     SAFE_CRATE_RE,
+    _is_symlink_or_junction,
     cache_gc,
     detect_backend,
     ensure_cache_dir,
     fetch_git_rev,
     get_cache_dir,
     hash_tree,
+    resolve_system_binary,
     scaffold_new_crate,
     walk_workspace_files,
 )
@@ -48,6 +50,7 @@ DEFAULT_MEMORY_BUDGET_GB = 48.0
 MAX_WIRE_FILE_BYTES = 2 * 1024 * 1024
 SAFE_CACHE_RE = re.compile(r"^build/[A-Za-z0-9_./-]+\.cache$")
 FORBIDDEN_EXEC_FLAGS = frozenset({"--axiom", "--axioms"})
+FORBIDDEN_PROVED_FLAGS = frozenset({"--unproved", "--stage1", "--fuel", "--trust-cache"})
 SHELL_META_CHARS = frozenset({";", "|", "&", "$", "`", "\n", "\r", "\0"})
 
 SCALES_BANNER = (
@@ -148,8 +151,10 @@ def _validate_exec_tokens(tokens: list[str], allow_unproved: bool = True) -> str
             return f"shell metacharacter in EXEC token: {tok!r}"
         if tok in FORBIDDEN_EXEC_FLAGS or any(tok.startswith(f + "=") for f in FORBIDDEN_EXEC_FLAGS):
             return f"disallowed flag in EXEC command: {tok!r}"
-        if not allow_unproved and tok == "--unproved":
-            return "disallowed --unproved flag in proved execution mode"
+        if not allow_unproved and (
+            tok in FORBIDDEN_PROVED_FLAGS or any(tok.startswith(f + "=") for f in FORBIDDEN_PROVED_FLAGS)
+        ):
+            return f"disallowed {tok!r} flag in proved execution mode"
     return None
 
 
@@ -177,6 +182,11 @@ def run_host_cmd(
     capture: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     full_cmd = build_backend_cmd(cmd, cwd=cwd, use_wsl=use_wsl)
+    if full_cmd:
+        exe = full_cmd[0]
+        is_bare = bool(exe) and "/" not in exe and "\\" not in exe and not Path(exe).is_absolute()
+        if exe in ("wsl", "docker") or (os.name == "nt" and is_bare):
+            full_cmd = [resolve_system_binary(exe)] + full_cmd[1:]
     return subprocess.run(
         full_cmd, cwd=cwd, input=stdin_text, capture_output=capture, text=True, check=False
     )
@@ -251,7 +261,7 @@ def collect_workspace_frames(workspace_dir: Path) -> list[str]:
         _append_frame(out, "LOCK", _split_wire_lines(_read_bounded_utf8(lock_path)))
 
     for rel, p in files:
-        if p.suffix in (".antt", ".rt", ".rs") and not any(ch.isspace() for ch in rel):
+        if p.suffix.lower() in (".antt", ".rt", ".rs") and not any(ch.isspace() for ch in rel):
             _append_frame(out, "SPEC", _split_wire_lines(_read_bounded_utf8(p)), meta=rel)
     return out
 
@@ -331,7 +341,7 @@ def execute_plan(
         print(f"{APP_NAME}: invalid memory budget: {memory_budget_gb}", file=out)
         return 2
     ws = cwd or Path.cwd()
-    runner = exec_fn or (lambda cmd: run_host_cmd(_resolve_live_rattle_argv(cmd, workspace_dir=ws), cwd=ws).returncode)
+    purge_runner = exec_fn or (lambda cmd: run_host_cmd(cmd, cwd=ws).returncode)
     cache_absent_for_next = False
     saw_ok = False
     exec_count = 0
@@ -350,7 +360,7 @@ def execute_plan(
             if plan_only:
                 print(f"rm -rf -- {target}", file=out)
                 continue
-            if not safe_purge_cache(target, runner):
+            if not safe_purge_cache(target, purge_runner):
                 print(f"{APP_NAME}: rejected symlink or failed to purge cache {target}", file=out)
                 return 2
             if transcript_out is not None:
@@ -393,20 +403,35 @@ def execute_plan(
             if err:
                 print(f"{APP_NAME}: rejected EXEC command ({err})", file=out)
                 return 2
-            needed = step_memory_gb(tokens)
+            try:
+                resolved_argv = _resolve_live_rattle_argv(
+                    tokens,
+                    workspace_dir=ws,
+                    stage1=stage1,
+                    unproved_safe=unproved_safe,
+                )
+            except ValueError as exc:
+                print(f"{APP_NAME}: rejected EXEC command ({exc})", file=out)
+                return 2
+            effective_tokens = ["rattle", *resolved_argv[1:]]
+            post_err = _validate_exec_tokens(effective_tokens, allow_unproved=allow_unproved)
+            if post_err:
+                print(f"{APP_NAME}: rejected resolved EXEC command ({post_err})", file=out)
+                return 2
+            needed = step_memory_gb(effective_tokens)
             if needed > memory_budget_gb:
                 print(
                     f"{APP_NAME}: step exceeds memory budget ({needed:.1f}GB > {memory_budget_gb:.1f}GB)",
                     file=out,
                 )
                 return 2
-            rc = runner(tokens)
+            rc = exec_fn(effective_tokens) if exec_fn is not None else run_host_cmd(resolved_argv, cwd=ws).returncode
             if transcript_out is not None:
                 transcript_out.append(
                     {
-                        "kind_tag": _infer_exec_kind_tag(tokens),
-                        "crate_name": _extract_crate_name_from_exec(tokens),
-                        "argv": tokens,
+                        "kind_tag": _infer_exec_kind_tag(effective_tokens),
+                        "crate_name": _extract_crate_name_from_exec(effective_tokens),
+                        "argv": effective_tokens,
                         "exit_code": rc,
                         "cache_absent_before": cache_absent_for_next,
                         "cache_target": "",
@@ -509,15 +534,14 @@ def _resolve_live_toolchain_sha256(
 ) -> str | None:
     use_stage1 = stage1 or os.environ.get("SCALES_STAGE1", "").strip() == "1"
     if not use_stage1:
-        env_sha = os.environ.get("SCALES_TOOLCHAIN_SHA256", "").strip()
-        if env_sha:
-            return env_sha
         rattle_bin = os.environ.get("RATTLE_BIN", "/root/src/rattle/rattle/build/rattle")
     else:
         rattle_bin = os.environ.get("RATTLE_STAGE1_BIN", "/root/src/rattle/rattle/build/stage1/bootstrap")
     if detect_backend() == "native":
         local_p = Path(rattle_bin)
-        if local_p.is_file() and not local_p.is_symlink():
+        if _is_symlink_or_junction(local_p):
+            return None
+        if local_p.is_file():
             return compute_file_sha256(local_p)
     proc = cmd_fn(["sha256sum", rattle_bin], cwd=cwd, capture=True)
     if proc.returncode == 0 and proc.stdout.strip():
@@ -529,15 +553,12 @@ def _resolve_live_logic_sha256(
     cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
     cwd: Path | None = None,
 ) -> str | None:
-    env_sha = os.environ.get("SCALES_CHECKED_LOGIC_SHA256", "").strip()
-    if env_sha:
-        return env_sha
     logic_path = os.environ.get("SCALES_CHECKED_LOGIC", "").strip()
     if not logic_path:
         return None
     if detect_backend() == "native":
         lp = Path(logic_path)
-        if lp.is_symlink():
+        if _is_symlink_or_junction(lp):
             return None
         if lp.is_file():
             return compute_file_sha256(lp)
@@ -577,9 +598,10 @@ def _preflight_lockfile_guards(
                 ws,
                 actual_rattle_sha256=live_sha,
                 actual_logic_sha256=live_logic,
+                lock_meta=meta,
             )
         )
-    for err in verify_lockfile_unconfined(ws):
+    for err in verify_lockfile_unconfined(ws, lock_meta=meta):
         if err not in errors:
             errors.append(err)
     return errors
@@ -635,16 +657,10 @@ def run_core_and_execute(
         sys.stderr.write(_format_core_failure(proc))
         return proc.returncode
     transcript: list[dict[str, object]] = []
-    live_exec = exec_fn or (
-        lambda cmd: run_host_cmd(
-            _resolve_live_rattle_argv(cmd, workspace_dir=ws, stage1=effective_stage1, unproved_safe=unproved_safe),
-            cwd=ws,
-        ).returncode
-    )
     rc = execute_plan(
         proc.stdout.splitlines(),
         memory_budget_gb=memory_budget_gb,
-        exec_fn=live_exec,
+        exec_fn=exec_fn,
         transcript_out=transcript,
         plan_only=plan_only,
         cwd=ws,
@@ -697,17 +713,22 @@ def run_core_and_execute(
 
 
 def _run_strict_core(workspace_dir: Path) -> int:
-    """Invoke independent proved kernel (`antt-core --kernel both`) over emitted .contracts.cache and .theorem.cache dirs."""
+    """Invoke independent proved kernel (`antt-core --kernel both`) over emitted .contracts/.theorem/.typing.cache dirs."""
     antt_core = os.environ.get("ANTT_CORE_BIN", "/root/src/rattle/antt/target/release/antt-core")
     build_dir = workspace_dir / "build"
+    if _is_symlink_or_junction(build_dir):
+        sys.stderr.write(f"{APP_NAME}: --strict-core refusing symlink or junction build directory: {build_dir}\n")
+        return 2
     cache_inputs: list[str] = []
     if build_dir.is_dir():
-        for pat in ("*.contracts.cache", "*.theorem.cache"):
+        for pat in ("*.contracts.cache", "*.theorem.cache", "*.typing.cache"):
             for p in sorted(build_dir.glob(pat)):
-                if p.is_dir() and not p.is_symlink():
+                if p.is_dir() and not _is_symlink_or_junction(p):
                     cache_inputs.append(p.relative_to(workspace_dir).as_posix())
     if not cache_inputs:
-        sys.stderr.write(f"{APP_NAME}: --strict-core found zero .contracts.cache/.theorem.cache dirs under build/\n")
+        sys.stderr.write(
+            f"{APP_NAME}: --strict-core found zero .contracts.cache/.theorem.cache/.typing.cache dirs under build/\n"
+        )
         return 1
     cmd = [
         antt_core,

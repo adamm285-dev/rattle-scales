@@ -638,6 +638,13 @@ fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
                 return Err(err_bytes(b"ERR MalformedFrame: SPEC frame missing relative path\n"));
             }
             let rel = toks[3].clone();
+            let mut dup_idx: usize = 0;
+            while dup_idx < spec_files.len() {
+                if scales_core::bytes_eq(&spec_files[dup_idx].0, &rel) {
+                    return Err(err_bytes(b"ERR DuplicateFrame: duplicate SPEC frame path\n"));
+                }
+                dup_idx += 1;
+            }
             let mut body: Vec<Vec<u8>> = Vec::new();
             let mut k = body_start;
             while k < body_end {
@@ -749,6 +756,9 @@ fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
             }
             let name = extract_quoted_value(&line, b"name");
             if name.len() > 0 {
+                if crates.len() >= 4096 {
+                    return Err(err_bytes(b"ERR WorkspaceTooLarge: exceeded 4096 crate limit\n"));
+                }
                 crates.push(scales_core::CrateInfo {
                     id: crates.len(),
                     name,

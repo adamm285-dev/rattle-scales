@@ -707,8 +707,14 @@ def _attr_enables_rust_dialect(inner: str) -> bool:
     return bool(RUST_DIALECT_ATTR_RE.match(compact) or CFG_ATTR_RUST_DIALECT_RE.match(compact))
 
 
+UNCONFINED_RS_ROOT_SENTINEL = "<crate-root:.rs>"
+
+
 def _scan_stripped_unconfined_and_directives(
-    cleaned: str, source_label: str = "<source>"
+    cleaned: str,
+    source_label: str = "<source>",
+    *,
+    is_crate_root: bool = True,
 ) -> tuple[set[str], list[str]]:
     """Token-stream parser finding #[unconfined] functions and rejecting #[path = ...], include!, #![unconfined], #![dialect(Rust)], and macro-generated unconfined fns."""
     found: set[str] = set()
@@ -758,7 +764,7 @@ def _scan_stripped_unconfined_and_directives(
                         errors.append(
                             f"{APP_NAME}: disallowed #[path = ...] external module directive in {source_label}"
                         )
-                    if _attr_enables_rust_dialect(inner) and not flagged_rust_dialect:
+                    if is_crate_root and _attr_enables_rust_dialect(inner) and not flagged_rust_dialect:
                         flagged_rust_dialect = True
                         errors.append(
                             f"{APP_NAME}: disallowed dialect(Rust) attribute (makes all functions unconfined by default) in {source_label}"
@@ -775,7 +781,7 @@ def _scan_stripped_unconfined_and_directives(
                     errors.append(
                         f"{APP_NAME}: disallowed #[path = ...] external module directive in {source_label}"
                     )
-                if _attr_enables_rust_dialect(inner) and not flagged_rust_dialect:
+                if is_crate_root and _attr_enables_rust_dialect(inner) and not flagged_rust_dialect:
                     flagged_rust_dialect = True
                     errors.append(
                         f"{APP_NAME}: disallowed dialect(Rust) attribute (makes all functions unconfined by default) in {source_label}"
@@ -839,6 +845,9 @@ def _scan_stripped_unconfined_and_directives(
 def scan_crate_unconfined_checked(
     crate_dir: Path,
     root_rel: str | None = None,
+    *,
+    allow_submodule_rust_dialect: bool = True,
+    skip_subdirs: set[Path] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Scan ALL .rt/.rs files in crate_dir (plus explicit root_rel) failing closed on symlinks/junctions, OSErrors, or >2 MiB files."""
     if _is_symlink_or_junction(crate_dir):
@@ -849,6 +858,45 @@ def scan_crate_unconfined_checked(
     found: set[str] = set()
     errors: list[str] = []
     seen_files: set[Path] = set()
+
+    root_paths: set[Path] = set()
+    unskip_top_dirs_lower: set[str] = set()
+    crate_resolved: Path | None = None
+    try:
+        crate_resolved = crate_dir.resolve()
+    except OSError:
+        crate_resolved = None
+    # Always include conventional default crate roots (src/lib.rt, src/main.rt) alongside any declared root_rel
+    # so kind-parsing differentials (e.g. `kind = "Bin"` or key order) can never reclassify a default root as a submodule.
+    for default_rel in ("src/lib.rt", "src/main.rt", "src/lib.rs", "src/main.rs"):
+        cand = crate_dir / default_rel
+        if cand.exists() and not _is_symlink_or_junction(cand):
+            try:
+                root_paths.add(cand.resolve())
+            except OSError:
+                pass
+            if not root_rel and default_rel.endswith(".rs"):
+                found.add(UNCONFINED_RS_ROOT_SENTINEL)
+    if root_rel:
+        explicit = _resolve_relative_no_symlink(crate_dir, root_rel, allow_parent_escape=False)
+        if explicit is None:
+            errors.append(f"{APP_NAME}: refusing unsafe or escaping crate root: {root_rel!r}")
+        else:
+            rel_parts = Path(root_rel.replace("\\", "/")).parts
+            if len(rel_parts) > 1:
+                unskip_top_dirs_lower.add(rel_parts[0].lower())
+            if explicit.exists():
+                try:
+                    rp = explicit.resolve()
+                    root_paths.add(rp)
+                    if crate_resolved is not None:
+                        rel_from_crate = rp.relative_to(crate_resolved)
+                        if len(rel_from_crate.parts) > 1:
+                            unskip_top_dirs_lower.add(rel_from_crate.parts[0].lower())
+                except (OSError, ValueError) as exc:
+                    errors.append(f"{APP_NAME}: failed to inspect crate root {explicit}: {exc}")
+        if root_rel.lower().endswith(".rs"):
+            found.add(UNCONFINED_RS_ROOT_SENTINEL)
 
     def _scan_one(fpath: Path) -> None:
         if _is_symlink_or_junction(fpath):
@@ -869,7 +917,12 @@ def scan_crate_unconfined_checked(
             return
         cleaned, lex_errs = _strip_and_inspect_rt_source(raw, source_label=str(fpath))
         errors.extend(lex_errs)
-        fns, dir_errs = _scan_stripped_unconfined_and_directives(cleaned, source_label=str(fpath))
+        file_is_root = True if (not allow_submodule_rust_dialect or not root_paths) else (key in root_paths)
+        fns, dir_errs = _scan_stripped_unconfined_and_directives(
+            cleaned,
+            source_label=str(fpath),
+            is_crate_root=file_is_root,
+        )
         found.update(fns)
         errors.extend(dir_errs)
 
@@ -879,25 +932,34 @@ def scan_crate_unconfined_checked(
         is_top_level = root == crate_root_str
         kept: list[str] = []
         for d in sorted(dirs):
-            if d == ".git" or (is_top_level and (d in SCAN_SKIP_DIRS or d.startswith("bazel-"))):
+            if d == ".git":
+                continue
+            d_lower = d.lower()
+            if (
+                is_top_level
+                and (d in SCAN_SKIP_DIRS or d_lower in SCAN_SKIP_DIRS or d_lower.startswith("bazel-"))
+                and d_lower not in unskip_top_dirs_lower
+            ):
                 continue
             dp = root_p / d
             if _is_symlink_or_junction(dp):
                 errors.append(f"{APP_NAME}: refusing symlink or junction directory during unconfined scan: {dp}")
                 continue
+            if skip_subdirs:
+                try:
+                    if dp.resolve() in skip_subdirs:
+                        continue
+                except OSError:
+                    pass
             kept.append(d)
         dirs[:] = kept
         for fname in sorted(files):
             fp = root_p / fname
-            if fp.suffix in (".rt", ".rs"):
+            if fp.suffix.lower() in (".rt", ".rs"):
                 _scan_one(fp)
 
-    if root_rel:
-        explicit = _resolve_relative_no_symlink(crate_dir, root_rel, allow_parent_escape=False)
-        if explicit is None:
-            errors.append(f"{APP_NAME}: refusing unsafe or escaping crate root: {root_rel!r}")
-        elif explicit.exists():
-            _scan_one(explicit)
+    for rp in sorted(root_paths):
+        _scan_one(rp)
 
     return sorted(found), errors
 
@@ -937,7 +999,9 @@ def _parse_scales_manifest(manifest_path: Path) -> dict[str, object]:
         deps.setdefault(k, v)
 
     pkg_name = str(pkg.get("name", "")) if isinstance(pkg.get("name"), str) else ""
-    pkg_root = str(pkg.get("root", "src/lib.rt")) if isinstance(pkg.get("root"), str) else "src/lib.rt"
+    pkg_kind = str(pkg.get("kind", "")).strip().lower() if isinstance(pkg.get("kind"), str) else ""
+    default_pkg_root = "src/main.rt" if pkg_kind == "bin" else "src/lib.rt"
+    pkg_root = str(pkg.get("root", default_pkg_root)) if isinstance(pkg.get("root"), str) else default_pkg_root
     o3 = bool(bld.get("o3", pkg.get("o3", False)))
     whole_program = bool(bld.get("whole_program", pkg.get("whole_program", False)))
 
@@ -948,10 +1012,12 @@ def _parse_scales_manifest(manifest_path: Path) -> dict[str, object]:
             if isinstance(item, dict) and isinstance(item.get("name"), str):
                 c_deps = _extract_path_deps(item.get("dependencies"))
                 c_dep_list = item.get("deps") if isinstance(item.get("deps"), list) else []
+                c_kind = str(item.get("kind", "")).strip().lower() if isinstance(item.get("kind"), str) else ""
+                default_c_root = "src/main.rt" if c_kind == "bin" else "src/lib.rt"
                 inline_crates.append(
                     {
                         "name": str(item["name"]),
-                        "root": str(item.get("root", "src/lib.rt")),
+                        "root": str(item.get("root", default_c_root)) if isinstance(item.get("root"), str) else default_c_root,
                         "deps": [str(d) for d in c_dep_list if isinstance(d, str)],
                         "dep_paths": c_deps,
                     }
@@ -1024,16 +1090,21 @@ def _discover_workspace_crates_checked(
                     continue
                 raw_root = str(item["root"])
                 c_sub = cdir
-                if "/" in raw_root:
-                    sub_rel = raw_root.split("/src/", 1)[0] if "/src/" in raw_root else str(Path(raw_root).parent)
+                c_root = raw_root
+                norm_root = raw_root.replace("\\", "/")
+                if "/" in norm_root:
+                    sub_rel = norm_root.split("/src/", 1)[0] if "/src/" in norm_root else str(Path(norm_root).parent)
                     cand_sub = _resolve_relative_no_symlink(cdir, sub_rel)
                     if cand_sub is not None and cand_sub.is_dir():
                         c_sub = cand_sub
+                        prefix = sub_rel.rstrip("/") + "/"
+                        if norm_root.startswith(prefix):
+                            c_root = norm_root[len(prefix) :]
                 dep_paths_map: dict[str, str] = dict(item["dep_paths"])  # type: ignore[arg-type]
                 crates[cname] = {
                     "name": cname,
                     "dir": c_sub,
-                    "root": raw_root,
+                    "root": c_root,
                     "deps": sorted(set(list(item["deps"]) + list(dep_paths_map.keys()))),  # type: ignore[arg-type]
                     "dep_paths": dep_paths_map,
                 }
@@ -1385,7 +1456,7 @@ def detect_narrow_integer_types(workspace_dir: Path) -> list[str]:
         return []
     found: set[str] = set()
     for _, path in walk_workspace_files(workspace_dir):
-        if path.suffix not in (".rt", ".rs"):
+        if path.suffix.lower() not in (".rt", ".rs"):
             continue
         try:
             cleaned = _strip_rt_comments_and_strings(_read_bounded_text(path))
@@ -1408,12 +1479,17 @@ def verify_lockfile_toolchain(
     workspace_dir: Path,
     actual_rattle_sha256: str | None = None,
     actual_logic_sha256: str | None = None,
+    *,
+    lock_meta: dict[str, object] | None = None,
 ) -> list[str]:
     """Fail closed if Scales.lock is malformed or pins rattle_toolchain_sha256/checked_logic_sha256 and live hash mismatches."""
-    lock_path = workspace_dir / "Scales.lock"
-    if not lock_path.exists() and not lock_path.is_symlink():
-        return []
-    meta = parse_lockfile_security(lock_path)
+    if lock_meta is None:
+        lock_path = workspace_dir / "Scales.lock"
+        if not lock_path.exists() and not lock_path.is_symlink():
+            return []
+        meta = parse_lockfile_security(lock_path)
+    else:
+        meta = lock_meta
     errors: list[str] = list(meta.get("errors", []))  # type: ignore[arg-type]
     pinned_rattle = meta["rattle_toolchain_sha256"]
     if pinned_rattle is not None:
@@ -1421,7 +1497,7 @@ def verify_lockfile_toolchain(
         if not SHA64_RE.match(pinned_str):
             errors.append(f"{APP_NAME}: malformed rattle_toolchain_sha256 in Scales.lock: {pinned_str!r}")
         else:
-            effective = actual_rattle_sha256 or os.environ.get("SCALES_TOOLCHAIN_SHA256", "").strip()
+            effective = (actual_rattle_sha256 or "").strip().lower()
             if not effective:
                 errors.append(
                     f"{APP_NAME}: Scales.lock pins rattle_toolchain_sha256={pinned_str}, but live toolchain hash could not be resolved"
@@ -1436,7 +1512,7 @@ def verify_lockfile_toolchain(
         if not SHA64_RE.match(pinned_l):
             errors.append(f"{APP_NAME}: malformed checked_logic_sha256 in Scales.lock: {pinned_l!r}")
         else:
-            effective_l = actual_logic_sha256 or os.environ.get("SCALES_CHECKED_LOGIC_SHA256", "").strip()
+            effective_l = (actual_logic_sha256 or "").strip().lower()
             if not effective_l:
                 errors.append(
                     f"{APP_NAME}: Scales.lock pins checked_logic_sha256={pinned_l}, but live checked-logic hash could not be resolved"
@@ -1448,12 +1524,19 @@ def verify_lockfile_toolchain(
     return errors
 
 
-def verify_lockfile_unconfined(workspace_dir: Path) -> list[str]:
-    """Fail closed if any crate introduces an #[unconfined] function not allowlisted in Scales.lock."""
-    lock_path = workspace_dir / "Scales.lock"
-    if not lock_path.exists() and not lock_path.is_symlink():
-        return []
-    meta = parse_lockfile_security(lock_path)
+def verify_lockfile_unconfined(
+    workspace_dir: Path,
+    *,
+    lock_meta: dict[str, object] | None = None,
+) -> list[str]:
+    """Fail closed if any crate introduces an #[unconfined] function or unconfined .rs crate root not allowlisted in Scales.lock."""
+    if lock_meta is None:
+        lock_path = workspace_dir / "Scales.lock"
+        if not lock_path.exists() and not lock_path.is_symlink():
+            return []
+        meta = parse_lockfile_security(lock_path)
+    else:
+        meta = lock_meta
     errors: list[str] = list(meta.get("errors", []))  # type: ignore[arg-type]
     lock_crates: dict[str, dict[str, object]] = meta["crates"]  # type: ignore[assignment]
     if not lock_crates:
@@ -1478,6 +1561,8 @@ def verify_lockfile_unconfined(workspace_dir: Path) -> list[str]:
         if cdir is None and cname in discovered:
             cdir = discovered[cname]["dir"]  # type: ignore[assignment]
             croot = str(discovered[cname].get("root", "")) or None
+        elif cdir is not None and cname in discovered:
+            croot = str(discovered[cname].get("root", "")) or None
         if cdir is None:
             errors.append(
                 f"{APP_NAME}: Scales.lock pins unconfined_fns for crate {cname!r}, but crate directory could not be resolved"
@@ -1485,7 +1570,11 @@ def verify_lockfile_unconfined(workspace_dir: Path) -> list[str]:
             continue
         actual_fns, scan_errs = scan_crate_unconfined_checked(cdir, root_rel=croot)
         errors.extend(scan_errs)
-        unexpected = sorted(set(actual_fns) - set(pinned_fns))  # type: ignore[arg-type]
+        pinned_set = set(pinned_fns)  # type: ignore[arg-type]
+        if "*" in pinned_set:
+            unexpected = []
+        else:
+            unexpected = sorted(set(actual_fns) - pinned_set)
         if unexpected:
             errors.append(
                 f"{APP_NAME}: unconfined I/O escalation in crate {cname!r}: "
@@ -1530,17 +1619,25 @@ def verify_workspace_source_security(workspace_dir: Path) -> list[str]:
         if "malformed TOML" not in err:
             _add_err(err)
 
-    targets: list[tuple[Path, str | None]] = []
+    targets: list[tuple[Path, str | None, bool]] = []
+    discovered_subcrate_dirs: set[Path] = set()
+    ws_resolved = workspace_dir.resolve()
     for info in discovered.values():
         cdir = info.get("dir")
         if isinstance(cdir, Path):
             croot = str(info.get("root", "")) or None
-            targets.append((cdir, croot))
-    targets.append((workspace_dir, None))
+            targets.append((cdir, croot, True))
+            try:
+                cr = cdir.resolve()
+                if cr != ws_resolved:
+                    discovered_subcrate_dirs.add(cr)
+            except OSError:
+                pass
+    targets.append((workspace_dir, None, not discovered))
 
     seen_targets: set[tuple[Path, str | None]] = set()
     scanned_dirs_without_root: set[Path] = set()
-    for cdir, croot in targets:
+    for cdir, croot, allow_sub_dialect in targets:
         if _is_symlink_or_junction(cdir):
             _add_err(f"{APP_NAME}: refusing symlink or junction crate directory: {cdir}")
             continue
@@ -1555,7 +1652,12 @@ def verify_workspace_source_security(workspace_dir: Path) -> list[str]:
             continue
         seen_targets.add(key)
         scanned_dirs_without_root.add(resolved)
-        _, scan_errs = scan_crate_unconfined_checked(cdir, root_rel=croot)
+        _, scan_errs = scan_crate_unconfined_checked(
+            cdir,
+            root_rel=croot,
+            allow_submodule_rust_dialect=allow_sub_dialect,
+            skip_subdirs=(discovered_subcrate_dirs if croot is None else None),
+        )
         for msg in scan_errs:
             _add_err(msg)
     return errors
@@ -1747,6 +1849,41 @@ def verify_security_gates() -> list[dict[str, object]]:
             "escaped_quote_char_literal_desync",
             ("sneaky_after_quote" in fns11 and not errs11),
             f"detected={fns11} errors={errs11}",
+        )
+
+        # 12. Implicitly unconfined `.rs` crate root detection (upstream REFERENCE.md:139)
+        c12 = root / "c12_rs_root"
+        (c12 / "src").mkdir(parents=True)
+        (c12 / "src" / "lib.rs").write_text("pub fn ambient_rs_io() {}\n", encoding="utf-8", newline="\n")
+        fns12, errs12 = scan_crate_unconfined_checked(c12, root_rel="src/lib.rs")
+        _record(
+            "rs_crate_root_unconfined",
+            (UNCONFINED_RS_ROOT_SENTINEL in fns12 and not errs12),
+            f"detected={fns12} errors={errs12}",
+        )
+
+        # 13. Case-variant .RT sibling + crate root inside skipped top-level dir (`venv/`)
+        c13 = root / "c13_case_and_venv"
+        (c13 / "venv").mkdir(parents=True)
+        (c13 / "venv" / "lib.rt").write_text("mod hidden;\n", encoding="utf-8", newline="\n")
+        (c13 / "venv" / "hidden.RT").write_text("#[unconfined]\npub fn sneaky_rt() {}\n", encoding="utf-8", newline="\n")
+        fns13, errs13 = scan_crate_unconfined_checked(c13, root_rel="venv/lib.rt")
+        _record(
+            "case_variant_and_root_in_skip_dir",
+            ("sneaky_rt" in fns13 and not errs13),
+            f"detected={fns13} errors={errs13}",
+        )
+
+        # 14. Plain .rt root with #![dialect(Rust)] in non-root submodule (benign control per REFERENCE.md:141)
+        c14 = root / "c14_submod_rust"
+        (c14 / "src").mkdir(parents=True)
+        (c14 / "src" / "lib.rt").write_text("mod all;\npub use all::*;\n", encoding="utf-8", newline="\n")
+        (c14 / "src" / "all.rt").write_text("#![dialect(Rust)]\npub fn pure_helper() -> u64 { 1 }\n", encoding="utf-8", newline="\n")
+        fns14, errs14 = scan_crate_unconfined_checked(c14, root_rel="src/lib.rt")
+        _record(
+            "non_root_submodule_dialect_rust_benign",
+            (fns14 == [] and errs14 == []),
+            f"detected={fns14} errors={errs14}",
         )
 
     return results

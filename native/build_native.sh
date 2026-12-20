@@ -6,8 +6,9 @@
 #     remain 100% pure #[total], zero-FFI, 0-axiom proved libraries.
 #   - native/src/fs_ops.rt uses pure Rattle std::fs + std::os::linux::prlimit64 +
 #     scales_core + scales_sha256 with zero C FFI.
-#   - ONLY native/c/spawn_shim.c (~160 LOC, zero malloc, hardened flags) handles
-#     fork + SIGPIPE/sigmask reset + optional RLIMIT_AS + direct execve + waitpid.
+#   - ONLY native/c/spawn_shim.c (zero direct malloc, <24 KiB stack, hardened flags)
+#     handles sealed-memfd load + inline SHA-256 pinning + LD_*/MALLOC_* env scrubbing +
+#     fork + SIGPIPE/SIGCHLD/sigmask reset + optional RLIMIT_AS + fexecve + waitpid.
 #
 # Links via Rattle's official C-FFI image flow:
 #   rattle imports -> cc imports.o spawn_shim.c -o image -> rattle link --unproved --image
