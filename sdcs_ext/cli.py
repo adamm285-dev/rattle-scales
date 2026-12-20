@@ -107,9 +107,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--use-wsl", action="store_true", help="Force running --mutate theorem command inside WSL2")
     parser.add_argument("--distill-log", type=Path, help="Run Gate-D AnTT proof-error distiller on a raw log file")
     parser.add_argument("--archive-log", type=Path, default=Path("build/antt_raw.log"), help="Archive destination for --distill-log")
+    parser.add_argument("--workspace", type=Path, default=None, help="Workspace root for Gate-D lemma auto-hints")
     parser.add_argument("--ci-endpoint", default="", help="Optional headless CI OpenAI-compatible URL")
     parser.add_argument("--model", default="gemma4-26b:latest")
-    parser.add_argument("--spec", type=Path, help="Path to .rt or .antt file to audit")
+    parser.add_argument("--spec", type=Path, help="Path to .rt, .rs, or .antt file to audit")
     args = parser.parse_args(argv)
 
     if args.distill_log:
@@ -121,7 +122,8 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(str(exc), file=sys.stderr)
             return 2
-        report = distill_antt_log(raw_log, args.archive_log)
+        ws_dir = args.workspace if args.workspace is not None else Path.cwd()
+        report = distill_antt_log(raw_log, args.archive_log, workspace_dir=ws_dir)
         print(report.to_json() if args.as_json else report.to_agent_summary())
         return 0 if report.status == "PASS" else 1
 

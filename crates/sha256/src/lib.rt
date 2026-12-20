@@ -1,0 +1,181 @@
+#![targets("x86_64-linux")]
+
+// scales_sha256: Pure #[total], 0-axiom FIPS 180-4 SHA-256 implementation in Rattle.
+// Proves termination, memory/bounds safety, exact modular add32 arithmetic, and padding/output length invariants
+// (functional FIPS 180-4 output digests are verified against NIST vectors in std_pack_verify).
+
+mod constants;
+
+#[total]
+pub fn add32(a: u32, b: u32) -> u32
+    ensures { result ≡ (a + b) % 4294967296 }
+{
+    (((a as u64) + (b as u64)) % 4294967296) as u32
+}
+
+#[total]
+pub fn rotr32(x: u32, n: u32) -> u32
+    requires { (1 ≤ n) × (n ≤ 31) }
+{
+    (x >> n) | (x << (32 - n))
+}
+
+#[total]
+pub fn load_be_u32(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    ((b0 as u32) << 24) | ((b1 as u32) << 16) | ((b2 as u32) << 8) | (b3 as u32)
+}
+
+#[total]
+pub fn hex_nibble(n: u8) -> u8
+    requires { n < 16 }
+    ensures { ((48 ≤ result) × (result ≤ 57)) ⊎ ((97 ≤ result) × (result ≤ 102)) }
+{
+    if n < 10 {
+        48 + n
+    } else {
+        87 + n
+    }
+}
+
+#[total]
+pub fn pad_message(msg: &[u8]) -> Vec<u8>
+    requires { length msg.now < 2305843009213693952 }
+    ensures {
+        (length result % 64 ≡ 0)
+            × (64 ≤ length result)
+            × (length msg.now + 9 ≤ length result)
+    }
+{
+    let n = msg.len();
+    let rem = (n + 9) % 64;
+    let zero_pad: usize = if rem == 0 { 0 } else { 64 - rem };
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(msg[i]);
+        i += 1;
+    }
+    out.push(128u8);
+    let mut z: usize = 0;
+    while z < zero_pad {
+        out.push(0u8);
+        z += 1;
+    }
+    let bit_len: u64 = (n as u64) * 8;
+    out.push(((bit_len >> 56) & 255) as u8);
+    out.push(((bit_len >> 48) & 255) as u8);
+    out.push(((bit_len >> 40) & 255) as u8);
+    out.push(((bit_len >> 32) & 255) as u8);
+    out.push(((bit_len >> 24) & 255) as u8);
+    out.push(((bit_len >> 16) & 255) as u8);
+    out.push(((bit_len >> 8) & 255) as u8);
+    out.push((bit_len & 255) as u8);
+    out
+}
+
+#[total]
+pub fn expand_schedule(padded: &[u8], off: usize) -> [u32; 64]
+    requires { off + 64 ≤ length padded.now }
+{
+    let mut w: [u32; 64] = [0u32; 64];
+    let mut i: usize = 0;
+    while i < 16 {
+        let idx = off + i * 4;
+        w[i] = load_be_u32(padded[idx], padded[idx + 1], padded[idx + 2], padded[idx + 3]);
+        i += 1;
+    }
+    let mut j: usize = 16;
+    while j < 64 {
+        let x0 = w[j - 15];
+        let s0 = rotr32(x0, 7) ^ rotr32(x0, 18) ^ (x0 >> 3);
+        let x1 = w[j - 2];
+        let s1 = rotr32(x1, 17) ^ rotr32(x1, 19) ^ (x1 >> 10);
+        w[j] = add32(add32(w[j - 16], s0), add32(w[j - 7], s1));
+        j += 1;
+    }
+    w
+}
+
+#[total]
+pub fn compress_block(state: &mut [u32; 8], w: &[u32; 64]) {
+    let mut a = state[0];
+    let mut b = state[1];
+    let mut c = state[2];
+    let mut d = state[3];
+    let mut e = state[4];
+    let mut f = state[5];
+    let mut g = state[6];
+    let mut h = state[7];
+
+    let mut r: usize = 0;
+    while r < 64 {
+        let s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = add32(add32(add32(h, s1), ch), add32(constants::K[r], w[r]));
+        let s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = add32(s0, maj);
+
+        h = g;
+        g = f;
+        f = e;
+        e = add32(d, t1);
+        d = c;
+        c = b;
+        b = a;
+        a = add32(t1, t2);
+        r += 1;
+    }
+
+    state[0] = add32(state[0], a);
+    state[1] = add32(state[1], b);
+    state[2] = add32(state[2], c);
+    state[3] = add32(state[3], d);
+    state[4] = add32(state[4], e);
+    state[5] = add32(state[5], f);
+    state[6] = add32(state[6], g);
+    state[7] = add32(state[7], h);
+}
+
+#[total]
+pub fn sha256_bytes(msg: &[u8]) -> [u8; 32]
+    requires { length msg.now < 2305843009213693952 }
+{
+    let padded = pad_message(msg);
+    let mut state = constants::IV;
+    let total = padded.len();
+    let mut off: usize = 0;
+    while off < total {
+        let w = expand_schedule(&padded, off);
+        compress_block(&mut state, &w);
+        off += 64;
+    }
+    let mut digest: [u8; 32] = [0u8; 32];
+    let mut k: usize = 0;
+    while k < 8 {
+        let word = state[k];
+        digest[k * 4] = ((word >> 24) & 255) as u8;
+        digest[k * 4 + 1] = ((word >> 16) & 255) as u8;
+        digest[k * 4 + 2] = ((word >> 8) & 255) as u8;
+        digest[k * 4 + 3] = (word & 255) as u8;
+        k += 1;
+    }
+    digest
+}
+
+#[total]
+pub fn sha256_hex(msg: &[u8]) -> Vec<u8>
+    requires { length msg.now < 2305843009213693952 }
+    ensures { length result ≡ 64 }
+{
+    let digest = sha256_bytes(msg);
+    let mut hex: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 32 {
+        let b = digest[i];
+        hex.push(hex_nibble(b / 16));
+        hex.push(hex_nibble(b % 16));
+        i += 1;
+    }
+    hex
+}

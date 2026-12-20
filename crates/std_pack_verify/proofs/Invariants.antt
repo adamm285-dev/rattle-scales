@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ◌-◌, ◌≤◌
+from Rattle.std_pack_verify.crate.given use eq_bytes-given
+
+abbrev pub eq_bytes {𝓁} : eq_bytes-given {𝓁, _}
+eq_bytes = record {
+    loop-i = λ now. now.i ≤ length now.a.now;
+    loop-i-measure = λ now. length now.a - now.i
+}

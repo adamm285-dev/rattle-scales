@@ -1,0 +1,51 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, Some, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌≡◌
+from native.List use get_elem?
+from Rattle.scales_eth_rlp.crate.given use
+    push_be_u64_trimmed-given,
+    decode_header-given,
+    encode_bytes-given,
+    encode_list-given,
+    decode_bytes_exact-given,
+    decode_u64_exact-given
+
+abbrev pub push_be_u64_trimmed {𝓁} : push_be_u64_trimmed-given {𝓁, _}
+push_be_u64_trimmed = record {
+    loop-k = λ now. (now.k ≤ now.n) × (length now.out.old ≡ length now.args.out.old + (now.n - now.k));
+    loop-k-measure = λ now. now.k
+}
+
+abbrev pub decode_header {𝓁} : decode_header-given {𝓁, _}
+decode_header = record {
+    loop-i = λ now. now.i ≤ now.size;
+    loop-i-measure = λ now. now.size - now.i
+}
+
+abbrev pub encode_bytes {𝓁} : encode_bytes-given {𝓁, _}
+encode_bytes = record {
+    loop-i = λ now. (now.i ≤ now.n) × (1 ≤ length now.out) × (now.i ≤ length now.out) × (length now.out ≤ now.i + 9);
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub encode_list {𝓁} : encode_list-given {𝓁, _}
+encode_list = record {
+    loop-i = λ now. (now.i ≤ now.n) × (1 ≤ length now.out) × (now.i + 1 ≤ length now.out) × (length now.out ≤ now.i + 9);
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub decode_bytes_exact {𝓁} : decode_bytes_exact-given {𝓁, _}
+decode_bytes_exact = record {
+    loop-i = λ now.
+        (now.i ≤ now.hdr.payload_len)
+            × (length now.out ≡ now.i)
+            × ((0 < now.i) → (now.hdr.header_len ≡ 0) → (get_elem? now.args.input.now 0 ≡ Some 0) → get_elem? now.out 0 ≡ Some 0);
+    loop-i-measure = λ now. now.hdr.payload_len - now.i
+}
+
+abbrev pub decode_u64_exact {𝓁} : decode_u64_exact-given {𝓁, _}
+decode_u64_exact = record {
+    loop-i = λ now. (now.i ≤ now.n) × ((0 < now.i) → (0 < now.acc));
+    loop-i-measure = λ now. now.n - now.i
+}

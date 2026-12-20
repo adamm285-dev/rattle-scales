@@ -1,0 +1,425 @@
+// Pure Zero-FFI Rattle Linux filesystem, symlink-safe cache purge,
+// prlimit64 query, and proved scales_sha256 file/tree hashing layer.
+
+use std::ffi::RefOsStr;
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::linux;
+
+const STDOUT_FD: u32 = 1;
+const STDERR_FD: u32 = 2;
+const RLIMIT_AS_LINUX: u32 = 9;
+const MAX_WALK_DEPTH: usize = 64;
+const MAX_WALK_FILES: usize = 50000;
+const MAX_HASH_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub fn write_fd_all(fd: u32, mut bytes: &[u8]) -> bool {
+    while bytes.len() > 0 {
+        match io::write(fd, bytes) {
+            Ok(0) => return false,
+            Ok(written) => {
+                bytes = bytes.split_at(written).1;
+            }
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+pub fn write_stdout(bytes: &[u8]) -> bool {
+    write_fd_all(STDOUT_FD, bytes)
+}
+
+pub fn write_stderr(bytes: &[u8]) -> bool {
+    write_fd_all(STDERR_FD, bytes)
+}
+
+pub fn make_err(msg: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    scales_core::push_bytes(&mut out, msg);
+    out
+}
+
+pub fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
+    if haystack.len() < suffix.len() {
+        return false;
+    }
+    let start = haystack.len() - suffix.len();
+    let mut i: usize = 0;
+    while i < suffix.len() {
+        if haystack[start + i] != suffix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut i: usize = 0;
+    while i < min_len {
+        if a[i] != b[i] {
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    a.len() < b.len()
+}
+
+pub fn sort_byte_vecs(items: &mut Vec<Vec<u8>>) {
+    let n = items.len();
+    let mut i: usize = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && bytes_lt(&items[j], &items[j - 1]) {
+            items.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+pub fn format_u64_decimal(mut v: u64) -> Vec<u8> {
+    if v == 0 {
+        let mut z: Vec<u8> = Vec::new();
+        z.push(48);
+        return z;
+    }
+    let mut rev: Vec<u8> = Vec::new();
+    while v > 0 {
+        rev.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = rev.len();
+    while i > 0 {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    out
+}
+
+pub fn join_posix_path(base: &[u8], rel: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if base.len() == 0 || scales_core::bytes_eq(base, b".") {
+        scales_core::push_bytes(&mut out, rel);
+        return out;
+    }
+    let mut base_end = base.len();
+    while base_end > 1 && base[base_end - 1] == 47 {
+        base_end -= 1;
+    }
+    let mut i: usize = 0;
+    while i < base_end {
+        out.push(base[i]);
+        i += 1;
+    }
+    if rel.len() > 0 {
+        if out.len() > 0 && out[out.len() - 1] != 47 {
+            out.push(47);
+        }
+        scales_core::push_bytes(&mut out, rel);
+    }
+    out
+}
+
+pub fn is_skip_dir_name(name: &[u8]) -> bool {
+    scales_core::bytes_eq(name, b".git")
+        || scales_core::bytes_eq(name, b"target")
+        || scales_core::bytes_eq(name, b"build")
+        || scales_core::bytes_eq(name, b".scales_cache")
+        || scales_core::bytes_eq(name, b"node_modules")
+        || scales_core::bytes_eq(name, b"__pycache__")
+        || starts_with(name, b"bazel-")
+}
+
+// Read a regular non-symlink file up to max_bytes. Rejects symlinks, dirs, FIFOs, and devices.
+pub fn safe_read_regular_file(path: &[u8], max_bytes: u64) -> Result<Vec<u8>, Vec<u8>> {
+    if path.len() == 0 {
+        return Err(make_err(b"ERR InvalidPath: empty file path\n"));
+    }
+    let meta = match fs::symlink_metadata(RefOsStr::from_bytes(path)) {
+        Ok(m) => m,
+        Err(_) => return Err(make_err(b"ERR IoError: failed to lstat file\n")),
+    };
+    if meta.is_symlink() {
+        return Err(make_err(b"ERR SymlinkRefused: refusing to read symlinked file\n"));
+    }
+    if !meta.is_file() {
+        return Err(make_err(b"ERR NotRegularFile: target is not a regular file\n"));
+    }
+    if meta.len() > max_bytes {
+        return Err(make_err(b"ERR FileTooLarge: file exceeds size limit\n"));
+    }
+    match fs::read(RefOsStr::from_bytes(path)) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(make_err(b"ERR IoError: failed to read file\n")),
+    }
+}
+
+// Check if path exists via lstat (without following symlinks). Returns Ok(false) ONLY on NotFound.
+pub fn path_exists_lstat(path: &[u8]) -> Result<bool, Vec<u8>> {
+    if path.len() == 0 {
+        return Err(make_err(b"ERR InvalidPath: empty path\n"));
+    }
+    match fs::symlink_metadata(RefOsStr::from_bytes(path)) {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            if e.kind() == ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(make_err(b"ERR IoError: lstat failed\n"))
+            }
+        }
+    }
+}
+
+// Deterministic, symlink-safe iterative workspace file walker returning sorted POSIX relative paths.
+pub fn walk_workspace_files(root: &[u8]) -> Result<Vec<Vec<u8>>, Vec<u8>> {
+    let root_meta = match fs::symlink_metadata(RefOsStr::from_bytes(root)) {
+        Ok(m) => m,
+        Err(_) => return Err(make_err(b"ERR IoError: workspace root does not exist\n")),
+    };
+    if root_meta.is_symlink() {
+        return Err(make_err(b"ERR SymlinkRefused: workspace root must not be a symlink\n"));
+    }
+    if !root_meta.is_dir() {
+        return Err(make_err(b"ERR NotDirectory: workspace root is not a directory\n"));
+    }
+
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    // Stack holds (relative_dir_bytes, depth)
+    let mut stack: Vec<(Vec<u8>, usize)> = Vec::new();
+    stack.push((Vec::new(), 0));
+
+    while let Some((rel_dir, depth)) = stack.pop() {
+        if depth > MAX_WALK_DEPTH {
+            return Err(make_err(b"ERR WalkDepthExceeded: workspace directory nesting too deep\n"));
+        }
+        let abs_dir = if rel_dir.len() == 0 {
+            let mut r: Vec<u8> = Vec::new();
+            scales_core::push_bytes(&mut r, root);
+            r
+        } else {
+            join_posix_path(root, &rel_dir)
+        };
+        let mut dir_iter = match fs::read_dir(RefOsStr::from_bytes(&abs_dir)) {
+            Ok(it) => it,
+            Err(_) => return Err(make_err(b"ERR IoError: failed to list directory\n")),
+        };
+        while let Some(entry_res) = dir_iter.next() {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(_) => return Err(make_err(b"ERR IoError: failed reading directory entry\n")),
+            };
+            let name_os = entry.file_name();
+            let name_bytes = name_os.as_os_str().as_bytes();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => return Err(make_err(b"ERR IoError: failed to lstat directory entry\n")),
+            };
+            if meta.is_symlink() {
+                continue;
+            }
+            let child_rel = if rel_dir.len() == 0 {
+                let mut c: Vec<u8> = Vec::new();
+                scales_core::push_bytes(&mut c, name_bytes);
+                c
+            } else {
+                join_posix_path(&rel_dir, name_bytes)
+            };
+            if meta.is_dir() {
+                if !is_skip_dir_name(name_bytes) {
+                    stack.push((child_rel, depth + 1));
+                }
+            } else if meta.is_file() {
+                if files.len() >= MAX_WALK_FILES {
+                    return Err(make_err(b"ERR WalkLimitExceeded: too many files in workspace\n"));
+                }
+                files.push(child_rel);
+            }
+        }
+    }
+
+    sort_byte_vecs(&mut files);
+    Ok(files)
+}
+
+pub fn is_allowed_cache_relpath(rel: &[u8]) -> bool {
+    if !scales_core::is_safe_rel_path(rel) {
+        return false;
+    }
+    if ends_with(rel, b".cache") {
+        return true;
+    }
+    if starts_with(rel, b"build/") && rel.len() > 6 {
+        return true;
+    }
+    if starts_with(rel, b".scales_cache/") && rel.len() > 14 {
+        return true;
+    }
+    false
+}
+
+// Symlink-safe cache purge in pure Rattle:
+// 1. Validates rel_cache via proved scales_core::is_safe_rel_path + cache prefix/suffix allowlist.
+// 2. Checks EVERY ancestor component AND the leaf under workspace_root via lstat (symlink_metadata).
+// 3. Refuses ANY symlink anywhere along the path before deleting anything.
+// 4. Uses std::fs::remove_dir_all (openat O_NOFOLLOW) or std::fs::remove_file on the verified leaf.
+pub fn safe_purge_cache(workspace_root: &[u8], rel_cache: &[u8]) -> Result<bool, Vec<u8>> {
+    if !is_allowed_cache_relpath(rel_cache) {
+        return Err(make_err(b"ERR UnsafeCachePath: path must be safe relative .cache or under build/ or .scales_cache/\n"));
+    }
+    let root_meta = match fs::symlink_metadata(RefOsStr::from_bytes(workspace_root)) {
+        Ok(m) => m,
+        Err(_) => return Err(make_err(b"ERR InvalidWorkspace: workspace root does not exist\n")),
+    };
+    if root_meta.is_symlink() {
+        return Err(make_err(b"ERR SymlinkTraversal: refusing symlink workspace root in cache purge\n"));
+    }
+    if !root_meta.is_dir() {
+        return Err(make_err(b"ERR InvalidWorkspace: workspace root is not a directory\n"));
+    }
+
+    // Split rel_cache into non-empty components on '/'
+    let mut parts: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < rel_cache.len() {
+        let b = rel_cache[i];
+        if b == 47 {
+            if cur.len() == 0 {
+                return Err(make_err(b"ERR UnsafeCachePath: empty path segment\n"));
+            }
+            parts.push(cur);
+            cur = Vec::new();
+        } else {
+            cur.push(b);
+        }
+        i += 1;
+    }
+    if cur.len() == 0 {
+        return Err(make_err(b"ERR UnsafeCachePath: trailing slash in cache target\n"));
+    }
+    parts.push(cur);
+
+    // Walk every ancestor component + leaf checking symlink_metadata
+    let mut prefix_rel: Vec<u8> = Vec::new();
+    let mut idx: usize = 0;
+    let last_idx = parts.len() - 1;
+    let mut leaf_is_dir = false;
+    let mut leaf_is_file = false;
+    let mut leaf_path: Vec<u8> = Vec::new();
+
+    while idx < parts.len() {
+        if scales_core::bytes_eq(&parts[idx], b".") || scales_core::bytes_eq(&parts[idx], b"..") {
+            return Err(make_err(b"ERR UnsafeCachePath: dot segment forbidden\n"));
+        }
+        if prefix_rel.len() > 0 {
+            prefix_rel.push(47);
+        }
+        scales_core::push_bytes(&mut prefix_rel, &parts[idx]);
+        let full = join_posix_path(workspace_root, &prefix_rel);
+        let meta = match fs::symlink_metadata(RefOsStr::from_bytes(&full)) {
+            Ok(m) => m,
+            Err(e) => {
+                if e.kind() == ErrorKind::NotFound {
+                    return Ok(false);
+                }
+                return Err(make_err(b"ERR IoError: lstat failed while checking cache path\n"));
+            }
+        };
+        if meta.is_symlink() {
+            return Err(make_err(b"ERR SymlinkTraversal: refusing symlink in cache purge path\n"));
+        }
+        if idx < last_idx {
+            if !meta.is_dir() {
+                return Err(make_err(b"ERR UnsafeCachePath: ancestor component is not a directory\n"));
+            }
+        } else {
+            leaf_is_dir = meta.is_dir();
+            leaf_is_file = meta.is_file();
+            leaf_path = full;
+        }
+        idx += 1;
+    }
+
+    if leaf_is_dir {
+        match fs::remove_dir_all(RefOsStr::from_bytes(&leaf_path)) {
+            Ok(()) => Ok(true),
+            Err(_) => Err(make_err(b"ERR IoError: remove_dir_all failed on cache directory\n")),
+        }
+    } else if leaf_is_file {
+        match fs::remove_file(RefOsStr::from_bytes(&leaf_path)) {
+            Ok(()) => Ok(true),
+            Err(_) => Err(make_err(b"ERR IoError: remove_file failed on cache file\n")),
+        }
+    } else {
+        Err(make_err(b"ERR UnsafeCachePath: target is neither regular file nor directory\n"))
+    }
+}
+
+// Query current process RLIMIT_AS directly via pure Rattle std::os::linux::prlimit64.
+pub fn query_rlimit_as() -> Result<(u64, u64), Vec<u8>> {
+    let mut buf = [0u8; 16];
+    let rc = linux::prlimit64(0, RLIMIT_AS_LINUX, 0, &mut buf);
+    if rc < 0 {
+        return Err(make_err(b"ERR SyscallError: prlimit64(RLIMIT_AS) failed\n"));
+    }
+    let mut cur: u64 = 0;
+    let mut max: u64 = 0;
+    let mut i: usize = 0;
+    while i < 8 {
+        cur = cur | ((buf[i] as u64) << ((i * 8) as u32));
+        max = max | ((buf[i + 8] as u64) << ((i * 8) as u32));
+        i += 1;
+    }
+    Ok((cur, max))
+}
+
+// Proved FIPS 180-4 SHA-256 hex digest of a regular non-symlink file or directory tree.
+pub fn hash_path_sha256_hex(path: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let meta = match fs::symlink_metadata(RefOsStr::from_bytes(path)) {
+        Ok(m) => m,
+        Err(_) => return Err(make_err(b"ERR IoError: path not found\n")),
+    };
+    if meta.is_symlink() {
+        return Err(make_err(b"ERR SymlinkRefused: refusing to hash symlink target\n"));
+    }
+    if meta.is_file() {
+        let data = safe_read_regular_file(path, MAX_HASH_FILE_BYTES)?;
+        return Ok(scales_sha256::sha256_hex(&data));
+    }
+    if meta.is_dir() {
+        let rels = walk_workspace_files(path)?;
+        let mut manifest: Vec<u8> = Vec::new();
+        let mut i: usize = 0;
+        while i < rels.len() {
+            let full = join_posix_path(path, &rels[i]);
+            let data = safe_read_regular_file(&full, MAX_HASH_FILE_BYTES)?;
+            let fhex = scales_sha256::sha256_hex(&data);
+            scales_core::push_bytes(&mut manifest, &rels[i]);
+            manifest.push(0);
+            scales_core::push_bytes(&mut manifest, &fhex);
+            manifest.push(10);
+            i += 1;
+        }
+        return Ok(scales_sha256::sha256_hex(&manifest));
+    }
+    Err(make_err(b"ERR UnsupportedFileType: target must be regular file or directory\n"))
+}

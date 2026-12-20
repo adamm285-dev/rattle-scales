@@ -1,0 +1,120 @@
+#![targets("x86_64-linux")]
+
+// scales_u128: Reusable #[total], 0-axiom 128-bit unsigned arithmetic proved against unbounded ℕ.
+
+pub const U64_MAX: u64 = 18446744073709551615;
+
+#[derive(Copy, Clone, Drop)]
+pub struct U128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+#[total]
+pub fn from_u64(v: u64) -> U128
+    ensures { (result.hi ≡ 0) × (result.lo ≡ v) }
+{
+    U128 { hi: 0, lo: v }
+}
+
+#[total]
+pub fn add_u128(a: U128, b: U128) -> U128
+    requires { (a.hi * 2 ^ 64 + a.lo) + (b.hi * 2 ^ 64 + b.lo) < 2 ^ 128 }
+    ensures { result.hi * 2 ^ 64 + result.lo ≡ (a.hi * 2 ^ 64 + a.lo) + (b.hi * 2 ^ 64 + b.lo) }
+{
+    if a.lo > U64_MAX - b.lo {
+        let lo = a.lo - (U64_MAX - b.lo) - 1;
+        let hi = a.hi + b.hi + 1;
+        U128 { hi, lo }
+    } else {
+        let lo = a.lo + b.lo;
+        let hi = a.hi + b.hi;
+        U128 { hi, lo }
+    }
+}
+
+#[total]
+pub fn sub_u128(a: U128, b: U128) -> U128
+    requires { b.hi * 2 ^ 64 + b.lo ≤ a.hi * 2 ^ 64 + a.lo }
+    ensures { result.hi * 2 ^ 64 + result.lo + (b.hi * 2 ^ 64 + b.lo) ≡ a.hi * 2 ^ 64 + a.lo }
+{
+    if a.lo >= b.lo {
+        U128 {
+            hi: a.hi - b.hi,
+            lo: a.lo - b.lo,
+        }
+    } else {
+        U128 {
+            hi: a.hi - b.hi - 1,
+            lo: (U64_MAX - b.lo) + a.lo + 1,
+        }
+    }
+}
+
+#[total]
+pub fn mul_u64_wide(a: u64, b: u64) -> U128
+    ensures { (result.hi * 2 ^ 64 + result.lo ≡ a * b) × (result.lo < 2 ^ 64) }
+{
+    let base: u64 = 4294967296;
+    let a_lo = a % base;
+    let a_hi = a / base;
+    let b_lo = b % base;
+    let b_hi = b / base;
+
+    let p0 = a_lo * b_lo;
+    let p1 = a_lo * b_hi;
+    let p2 = a_hi * b_lo;
+    let p3 = a_hi * b_hi;
+
+    let mid = (p0 / base) + (p1 % base) + (p2 % base);
+    let lo = (p0 % base) + (mid % base) * base;
+    let hi = p3 + (p1 / base) + (p2 / base) + (mid / base);
+    U128 { hi, lo }
+}
+
+#[total]
+pub fn mul_div_floor(a: u64, b: u64, c: u64) -> u64
+    requires { (0 < c) × (a * b < (18446744073709551615 + 1) * c) }
+    ensures { result ≡ (a * b) / c }
+{
+    let prod = mul_u64_wide(a, b);
+    if prod.hi == 0 {
+        return prod.lo / c;
+    }
+    let half: u64 = 9223372036854775808;
+    let mut rem_hi: u64 = prod.hi;
+    let mut rem_lo: u64 = prod.lo;
+    let mut q: u64 = 0;
+    let mut bit: u64 = 64;
+    while bit > 0 {
+        bit -= 1;
+        let top = rem_hi / half;
+        let carry = rem_lo / half;
+        rem_hi = (rem_hi % half) * 2 + carry;
+        rem_lo = (rem_lo % half) * 2;
+        q = q * 2;
+        if top == 1 {
+            rem_hi = rem_hi + (U64_MAX - c) + 1;
+            q = q + 1;
+        } else if rem_hi >= c {
+            rem_hi = rem_hi - c;
+            q = q + 1;
+        }
+    }
+    q
+}
+
+#[total]
+pub fn mul_div_ceil(a: u64, b: u64, c: u64) -> u64
+    requires { (0 < c) × (a * b + c - 1 < (18446744073709551615 + 1) * c) }
+    ensures { result ≡ (a * b + c - 1) / c }
+{
+    let q = mul_div_floor(a, b, c);
+    let prod = mul_u64_wide(a, b);
+    let q_prod = mul_u64_wide(q, c);
+    if prod.hi > q_prod.hi || (prod.hi == q_prod.hi && prod.lo > q_prod.lo) {
+        q + 1
+    } else {
+        q
+    }
+}

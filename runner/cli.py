@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import json
 import math
 import os
 import re
@@ -27,6 +27,17 @@ from runner.os_layer import (
     hash_tree,  # noqa: F401
     scaffold_new_crate,
     walk_workspace_files,
+)
+from runner.workspace_intel import (
+    _parse_scales_manifest,
+    compute_crate_impact,
+    compute_file_sha256,
+    discover_workspace_crates,
+    parse_lockfile_security,
+    scan_unconfined_fns,
+    search_lemmas,
+    verify_lockfile_toolchain,
+    verify_lockfile_unconfined,
 )
 
 DEFAULT_MEMORY_BUDGET_GB = 48.0
@@ -177,17 +188,18 @@ def _sanitize_crate_name(stem: str) -> str:
 
 
 def prepare_single_file_scratch(rt_file: Path, cache_dir: Path | None = None) -> Path:
-    """Create a temporary LF-clean scratch workspace under SCALES_CACHE_DIR for `scales run/prove <file.rt>`."""
+    """Create a temporary LF-clean scratch workspace under SCALES_CACHE_DIR for `scales run/prove <file.rt|file.rs>`."""
     crate_name = _sanitize_crate_name(rt_file.stem)
     base = ensure_cache_dir(cache_dir) / "scratch"
     base.mkdir(parents=True, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix=f"single_{crate_name}_", dir=base))
     (scratch / "src").mkdir(parents=True, exist_ok=True)
     src_text = _read_bounded_utf8(rt_file)
-    (scratch / "src" / "main.rt").write_text(src_text, encoding="utf-8", newline="\n")
+    entry_name = "main.rs" if rt_file.suffix == ".rs" else "main.rt"
+    (scratch / "src" / entry_name).write_text(src_text, encoding="utf-8", newline="\n")
     (scratch / "Scales.toml").write_text(
         f'[package]\nname = "{crate_name}"\nversion = "0.1.0"\nkind = "bin"\n'
-        f'root = "src/main.rt"\ntarget = "x86_64-linux"\n',
+        f'root = "src/{entry_name}"\ntarget = "x86_64-linux"\n',
         encoding="utf-8",
         newline="\n",
     )
@@ -235,7 +247,7 @@ def collect_workspace_frames(workspace_dir: Path) -> list[str]:
         _append_frame(out, "LOCK", _split_wire_lines(_read_bounded_utf8(lock_path)))
 
     for rel, p in files:
-        if p.suffix in (".antt", ".rt") and not any(ch.isspace() for ch in rel):
+        if p.suffix in (".antt", ".rt", ".rs") and not any(ch.isspace() for ch in rel):
             _append_frame(out, "SPEC", _split_wire_lines(_read_bounded_utf8(p)), meta=rel)
     return out
 
@@ -246,12 +258,42 @@ def collect_workspace_wire_stdin(subcommand: str, workspace_dir: Path) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _resolve_live_rattle_argv(tokens: list[str]) -> list[str]:
-    """Resolve `rattle` executable path when running live host commands."""
+def _resolve_live_rattle_argv(
+    tokens: list[str],
+    workspace_dir: Path | None = None,
+    stage1: bool = False,
+) -> list[str]:
+    """Resolve `rattle` executable path and optional -O3/--whole-program or --stage1 fast-unproved flags."""
     if not tokens or tokens[0] != "rattle":
         return tokens
-    rattle_bin = os.environ.get("RATTLE_BIN", "/root/src/rattle/rattle/build/rattle")
+    step = tokens[1] if len(tokens) >= 2 else ""
+    proved_steps = {"contracts", "theorem", "typing", "verdict"}
+    use_stage1 = stage1 or os.environ.get("SCALES_STAGE1", "").strip() == "1"
+    if use_stage1 and step in proved_steps:
+        raise ValueError(f"{APP_NAME}: --stage1 bootstrap compiler is forbidden for proved step {step!r}")
+    if use_stage1:
+        rattle_bin = os.environ.get("RATTLE_STAGE1_BIN", "/root/src/rattle/rattle/build/stage1/bootstrap")
+    else:
+        rattle_bin = os.environ.get("RATTLE_BIN", "/root/src/rattle/rattle/build/rattle")
     resolved = [rattle_bin] + tokens[1:]
+    if workspace_dir is not None and (workspace_dir / "Scales.toml").is_file():
+        try:
+            manifest = _parse_scales_manifest(workspace_dir / "Scales.toml")
+        except (OSError, ValueError):
+            manifest = {}
+        o3 = bool(manifest.get("o3", False))
+        whole_prog = bool(manifest.get("whole_program", False))
+        opt_flags: list[str] = []
+        if (o3 or whole_prog) and step in ("build", "verdict"):
+            if "-O3" not in resolved:
+                opt_flags.append("-O3")
+            if whole_prog and "--whole-program" not in resolved:
+                opt_flags.append("--whole-program")
+        elif o3 and step == "object" and "--baseline" not in resolved:
+            if "-O3" not in resolved:
+                opt_flags.append("-O3")
+        if opt_flags and len(resolved) >= 2:
+            resolved = resolved[:2] + opt_flags + resolved[2:]
     # If a standard library/logic args file is explicitly configured for zero-Bazel runs, splice its flags
     logic_args_env = os.environ.get("SCALES_RATTLE_EXTRA_ARGS", "").strip()
     if logic_args_env:
@@ -278,7 +320,7 @@ def execute_plan(
         print(f"{APP_NAME}: invalid memory budget: {memory_budget_gb}", file=out)
         return 2
     ws = cwd or Path.cwd()
-    runner = exec_fn or (lambda cmd: run_host_cmd(_resolve_live_rattle_argv(cmd), cwd=ws).returncode)
+    runner = exec_fn or (lambda cmd: run_host_cmd(_resolve_live_rattle_argv(cmd, workspace_dir=ws), cwd=ws).returncode)
     cache_absent_for_next = False
     saw_ok = False
     exec_count = 0
@@ -316,7 +358,15 @@ def execute_plan(
             cmd_str = line[len("EXEC ") :].strip()
             exec_count += 1
             if plan_only:
-                print(cmd_str, file=out)
+                try:
+                    preview_toks = shlex.split(cmd_str)
+                    if preview_toks and preview_toks[0] == "rattle":
+                        resolved_preview = _resolve_live_rattle_argv(preview_toks, workspace_dir=ws)
+                        print(" ".join(["rattle"] + resolved_preview[1:]), file=out)
+                    else:
+                        print(cmd_str, file=out)
+                except ValueError:
+                    print(cmd_str, file=out)
                 continue
             try:
                 tokens = shlex.split(cmd_str)
@@ -402,19 +452,19 @@ def _collect_verdict_axiom_lines(workspace_dir: Path) -> list[str]:
 
 
 def _verify_verdict_binary_identity(workspace_dir: Path) -> str | None:
-    """If both build/<bin> and build/<bin>.verdict exist, verify exact byte equality (eth-rattle cmp invariant)."""
+    """If both build/<bin> and build/<bin>.verdict exist, verify streaming SHA-256 equality and reject symlinks."""
     build_dir = workspace_dir / "build"
     if not build_dir.is_dir():
         return None
     for vp in sorted(build_dir.glob("*.verdict")):
-        if not vp.is_file() or vp.is_symlink():
+        if vp.is_symlink():
+            return f"{APP_NAME}: refusing symlink verdict artifact: {vp}"
+        if not vp.is_file():
             continue
         bin_path = vp.with_suffix("")
-        if (
-            bin_path.is_file()
-            and not bin_path.is_symlink()
-            and hashlib.sha256(vp.read_bytes()).digest() != hashlib.sha256(bin_path.read_bytes()).digest()
-        ):
+        if bin_path.is_symlink():
+            return f"{APP_NAME}: refusing symlink binary artifact: {bin_path}"
+        if bin_path.is_file() and compute_file_sha256(vp) != compute_file_sha256(bin_path):
             return f"{APP_NAME}: binary-to-verdict mismatch: {bin_path} != {vp}"
     return None
 
@@ -436,6 +486,85 @@ def _find_linked_binary(transcript: list[dict[str, object]]) -> str | None:
     return None
 
 
+def _resolve_live_toolchain_sha256(
+    cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
+    cwd: Path | None = None,
+    stage1: bool = False,
+) -> str | None:
+    use_stage1 = stage1 or os.environ.get("SCALES_STAGE1", "").strip() == "1"
+    if not use_stage1:
+        env_sha = os.environ.get("SCALES_TOOLCHAIN_SHA256", "").strip()
+        if env_sha:
+            return env_sha
+        rattle_bin = os.environ.get("RATTLE_BIN", "/root/src/rattle/rattle/build/rattle")
+    else:
+        rattle_bin = os.environ.get("RATTLE_STAGE1_BIN", "/root/src/rattle/rattle/build/stage1/bootstrap")
+    if detect_backend() == "native":
+        local_p = Path(rattle_bin)
+        if local_p.is_file() and not local_p.is_symlink():
+            return compute_file_sha256(local_p)
+    proc = cmd_fn(["sha256sum", rattle_bin], cwd=cwd, capture=True)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().split()[0].lower()
+    return None
+
+
+def _resolve_live_logic_sha256(
+    cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
+    cwd: Path | None = None,
+) -> str | None:
+    env_sha = os.environ.get("SCALES_CHECKED_LOGIC_SHA256", "").strip()
+    if env_sha:
+        return env_sha
+    logic_path = os.environ.get("SCALES_CHECKED_LOGIC", "").strip()
+    if not logic_path:
+        return None
+    if detect_backend() == "native":
+        lp = Path(logic_path)
+        if lp.is_symlink():
+            return None
+        if lp.is_file():
+            return compute_file_sha256(lp)
+        if lp.is_dir():
+            return hash_tree(lp)
+    proc = cmd_fn(["sha256sum", logic_path], cwd=cwd, capture=True)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().split()[0].lower()
+    return None
+
+
+def _preflight_lockfile_guards(
+    ws: Path,
+    cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
+    rattle_sha256: str | None = None,
+    stage1: bool = False,
+) -> list[str]:
+    """Enforce Scales.lock rattle_toolchain_sha256, checked_logic_sha256, and unconfined_fns surface pins."""
+    lock_path = ws / "Scales.lock"
+    if not lock_path.exists() and not lock_path.is_symlink():
+        return []
+    meta = parse_lockfile_security(lock_path)
+    errors: list[str] = list(meta.get("errors", []))  # type: ignore[arg-type]
+    if errors:
+        return errors
+    if meta["rattle_toolchain_sha256"] is not None or meta["checked_logic_sha256"] is not None:
+        live_sha = rattle_sha256
+        if live_sha is None and meta["rattle_toolchain_sha256"] is not None:
+            live_sha = _resolve_live_toolchain_sha256(cmd_fn=cmd_fn, cwd=ws, stage1=stage1)
+        live_logic = (
+            _resolve_live_logic_sha256(cmd_fn=cmd_fn, cwd=ws) if meta["checked_logic_sha256"] is not None else None
+        )
+        errors.extend(
+            verify_lockfile_toolchain(
+                ws,
+                actual_rattle_sha256=live_sha,
+                actual_logic_sha256=live_logic,
+            )
+        )
+    errors.extend(verify_lockfile_unconfined(ws))
+    return errors
+
+
 def run_core_and_execute(
     core_bin: str,
     args: list[str],
@@ -444,20 +573,47 @@ def run_core_and_execute(
     exec_fn: Callable[[list[str]], int] | None = None,
     plan_only: bool = False,
     memory_budget_gb: float = DEFAULT_MEMORY_BUDGET_GB,
+    stage1: bool = False,
+    rattle_sha256: str | None = None,
 ) -> int:
-    """Fail closed on non-zero core exit, truncated stdout, empty plans, disallowed verdict axioms, or transcript drift."""
+    """Fail closed on lockfile drift, non-zero core exit, truncated stdout, empty plans, disallowed axioms, or transcript drift."""
     ws = workspace_dir or Path.cwd()
     sub = args[0] if args else "check"
-    wire_in = collect_workspace_wire_stdin(sub, ws)
+    effective_stage1 = stage1 or os.environ.get("SCALES_STAGE1", "").strip() == "1"
+    if effective_stage1 and sub == "prove":
+        sys.stderr.write(f"{APP_NAME}: --stage1 is forbidden for `scales prove` (unproved builds only)\n")
+        return 2
+    if sub in ("check", "build", "prove", "plan", "run"):
+        guard_errors = _preflight_lockfile_guards(
+            ws,
+            cmd_fn=cmd_fn,
+            rattle_sha256=rattle_sha256,
+            stage1=effective_stage1,
+        )
+        if guard_errors:
+            for msg in guard_errors:
+                sys.stderr.write(msg + "\n")
+            return 1
+    try:
+        wire_in = collect_workspace_wire_stdin(sub, ws)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     proc = cmd_fn([core_bin], cwd=ws, stdin_text=wire_in, capture=True)
     if proc.returncode != 0:
         sys.stderr.write(_format_core_failure(proc))
         return proc.returncode
     transcript: list[dict[str, object]] = []
+    live_exec = exec_fn or (
+        lambda cmd: run_host_cmd(
+            _resolve_live_rattle_argv(cmd, workspace_dir=ws, stage1=effective_stage1),
+            cwd=ws,
+        ).returncode
+    )
     rc = execute_plan(
         proc.stdout.splitlines(),
         memory_budget_gb=memory_budget_gb,
-        exec_fn=exec_fn,
+        exec_fn=live_exec,
         transcript_out=transcript,
         plan_only=plan_only,
         cwd=ws,
@@ -547,18 +703,100 @@ def main(argv: list[str] | None = None) -> int:
     if not args or args[0] in ("-h", "--help"):
         if sys.stdout.isatty() and "--agent" not in args and "--json" not in args:
             print(SCALES_BANNER)
-        print(f"Usage: {APP_NAME} <new|check|build|prove|run|plan|tree|fetch|vendor|cache|audit> [options]")
+        print(
+            f"Usage: {APP_NAME} <new|check|build|prove|run|plan|tree|lemmas|impact|fetch|vendor|cache|audit> [options]"
+        )
         return 0
     sub = args[0]
     if sub == "audit":
         return subprocess.run([sys.executable, "-m", "sdcs_ext.cli"] + args[1:], check=False).returncode
+    if sub == "lemmas":
+        query = ""
+        ws_dir = Path.cwd()
+        limit = 10
+        as_json = False
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--json":
+                as_json = True
+                idx += 1
+            elif tok == "--workspace":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} lemmas: --workspace requires a directory path\n")
+                    return 2
+                ws_dir = Path(args[idx + 1])
+                idx += 2
+            elif tok == "--limit":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} lemmas: --limit requires a positive integer\n")
+                    return 2
+                try:
+                    limit = int(args[idx + 1])
+                except ValueError:
+                    sys.stderr.write(f"{APP_NAME} lemmas: invalid --limit {args[idx + 1]!r}\n")
+                    return 2
+                if limit < 1:
+                    sys.stderr.write(f"{APP_NAME} lemmas: --limit must be >= 1, got {limit}\n")
+                    return 2
+                idx += 2
+            elif tok.startswith("-"):
+                sys.stderr.write(f"{APP_NAME} lemmas: unknown option {tok!r}\n")
+                return 2
+            else:
+                query = tok
+                idx += 1
+        hits = search_lemmas(ws_dir, query, limit=limit)
+        if as_json:
+            print(json.dumps([{"name": h.name, "kind": h.kind, "file": h.file, "line": h.line, "signature": h.signature} for h in hits], indent=2))
+        elif not hits:
+            print(f"{APP_NAME} lemmas: no public lemmas matching {query!r} under {ws_dir}")
+        else:
+            for h in hits:
+                print(h.format_compact())
+        return 0
+    if sub == "impact":
+        target_crate = ""
+        ws_dir = Path.cwd()
+        as_json = False
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--json":
+                as_json = True
+                idx += 1
+            elif tok == "--workspace":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} impact: --workspace requires a directory path\n")
+                    return 2
+                ws_dir = Path(args[idx + 1])
+                idx += 2
+            elif tok.startswith("-"):
+                sys.stderr.write(f"{APP_NAME} impact: unknown option {tok!r}\n")
+                return 2
+            else:
+                target_crate = tok
+                idx += 1
+        if not target_crate:
+            sys.stderr.write(f"Usage: {APP_NAME} impact <crate_name> [--workspace <dir>] [--json]\n")
+            return 2
+        try:
+            report = compute_crate_impact(ws_dir, target_crate)
+        except (KeyError, ValueError) as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 2
+        print(json.dumps(report.to_dict(), indent=2) if as_json else report.format_text())
+        return 0
     if sub == "new":
         is_bin = False
         force = False
+        use_rs = False
         positional: list[str] = []
         for tok in args[1:]:
             if tok == "--bin":
                 is_bin = True
+            elif tok == "--rs":
+                use_rs = True
             elif tok == "--force":
                 force = True
             elif tok.startswith("-"):
@@ -567,9 +805,9 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 positional.append(tok)
         if len(positional) != 1:
-            sys.stderr.write(f"Usage: {APP_NAME} new <crate_name> [--bin] [--force]\n")
+            sys.stderr.write(f"Usage: {APP_NAME} new <crate_name> [--bin] [--rs] [--force]\n")
             return 2
-        scaffold_new_crate(positional[0], Path.cwd(), is_bin=is_bin, force=force)
+        scaffold_new_crate(positional[0], Path.cwd(), is_bin=is_bin, force=force, use_rs=use_rs)
         print(f"{APP_NAME}: created crate {positional[0]}")
         return 0
     if sub == "cache":
@@ -591,12 +829,20 @@ def main(argv: list[str] | None = None) -> int:
 
     memory_budget_gb = DEFAULT_MEMORY_BUDGET_GB
     strict_core = False
+    stage1 = False
+    show_io = False
     clean_rest: list[str] = []
     i = 1
     while i < len(args):
         tok = args[i]
         if tok == "--strict-core":
             strict_core = True
+            i += 1
+        elif tok == "--stage1":
+            stage1 = True
+            i += 1
+        elif tok == "--io" and sub == "tree":
+            show_io = True
             i += 1
         elif tok == "--max-mem-gb":
             if i + 1 >= len(args):
@@ -621,7 +867,7 @@ def main(argv: list[str] | None = None) -> int:
             i += 1
 
     core_bin = os.environ.get("SCALES_CORE_BIN", "/root/src/scales/core/build/scales_core")
-    if sub in ("run", "prove") and clean_rest and clean_rest[0].endswith(".rt"):
+    if sub in ("run", "prove") and clean_rest and clean_rest[0].endswith((".rt", ".rs")):
         scratch = prepare_single_file_scratch(Path(clean_rest[0]))
         try:
             rc = run_core_and_execute(
@@ -629,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
                 [sub] + clean_rest[1:],
                 workspace_dir=scratch,
                 memory_budget_gb=memory_budget_gb,
+                stage1=stage1,
             )
             if rc != 0:
                 return rc
@@ -641,9 +888,17 @@ def main(argv: list[str] | None = None) -> int:
         [sub] + clean_rest,
         plan_only=(sub == "plan"),
         memory_budget_gb=memory_budget_gb,
+        stage1=stage1,
     )
     if rc != 0:
         return rc
+    if sub == "tree" and show_io:
+        discovered = discover_workspace_crates(Path.cwd())
+        for cname in sorted(discovered):
+            croot = str(discovered[cname].get("root", "")) or None
+            fns = scan_unconfined_fns(discovered[cname]["dir"], root_rel=croot)  # type: ignore[arg-type]
+            tag = ", ".join(fns) if fns else "PURE (0 unconfined)"
+            print(f"[IO_SURFACE] {cname}: {tag}")
     if sub == "prove" and strict_core:
         return _run_strict_core(Path.cwd())
     return 0

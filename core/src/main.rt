@@ -192,6 +192,9 @@ fn parse_toml_section(line: &[u8]) -> u64 {
     if scales_core::bytes_eq(line, b"[[crate]]") {
         return 5;
     }
+    if scales_core::bytes_eq(line, b"[build]") || scales_core::bytes_eq(line, b"[workspace]") {
+        return 6;
+    }
     0
 }
 
@@ -773,7 +776,10 @@ fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
                     crates[last].root_path = root;
                 }
             }
-        } else if section == 2 && crates.len() > 0 {
+        } else if section == 2 {
+            if crates.len() == 0 {
+                return Err(err_bytes(b"ERR MalformedInput: [dependencies] section before [package]\n"));
+            }
             let last = crates.len() - 1;
             if find_key_value_start(&line, b"branch") < line.len()
                 || find_key_value_start(&line, b"tag") < line.len()
@@ -809,7 +815,16 @@ fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
             if allow_unp_open {
                 open_array_kind = 3;
             }
-            if crates.len() > 0 {
+            if crates.len() == 0 {
+                if extract_bool_value(&line, b"proved") != 0
+                    || extract_bool_value(&line, b"foreign") != 0
+                    || find_key_value_start(&line, b"axiom") < line.len()
+                    || find_key_value_start(&line, b"axioms") < line.len()
+                    || find_key_value_start(&line, b"unproved") < line.len()
+                {
+                    return Err(err_bytes(b"ERR MalformedInput: crate verification field before [package]\n"));
+                }
+            } else {
                 let last = crates.len() - 1;
                 let proved_b = extract_bool_value(&line, b"proved");
                 if proved_b == 1 {
@@ -819,11 +834,14 @@ fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
                 if foreign_b == 2 {
                     crates[last].foreign = true;
                 }
-                let (ax_single, _) = extract_string_array_state(&line, b"axiom");
+                let (ax_single, ax_single_open) = extract_string_array_state(&line, b"axiom");
                 let mut k: usize = 0;
                 while k < ax_single.len() {
                     crates[last].axioms.push(ax_single[k].clone());
                     k += 1;
+                }
+                if ax_single_open {
+                    open_array_kind = 1;
                 }
                 let (ax_arr, ax_open) = extract_string_array_state(&line, b"axioms");
                 let mut k2: usize = 0;

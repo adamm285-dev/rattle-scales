@@ -419,13 +419,7 @@ pub fn push_proved_pair(
 }
 
 #[total]
-pub fn push_proved_crate_steps(
-    steps: &mut Vec<PlanStep>,
-    cid: usize,
-    name: &[u8],
-    root: &[u8],
-    is_bin: bool,
-)
+pub fn push_contracts_step(steps: &mut Vec<PlanStep>, cid: usize, name: &[u8], root: &[u8])
     requires { specs.every_proved_preceded_by_purge steps.old }
     ensures {
         specs.every_proved_preceded_by_purge steps.new
@@ -452,9 +446,20 @@ pub fn push_proved_crate_steps(
             b"",
         ),
     );
+}
+
+#[total]
+pub fn push_theorem_step(steps: &mut Vec<PlanStep>, cid: usize, name: &[u8], root: &[u8])
+    requires { specs.every_proved_preceded_by_purge steps.old }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.old ≤ length steps.new)
+    }
+{
     let t_cache_1 = build_line(b"build/", name, b".theorem.cache");
     let t_cache_2 = build_line(b"build/", name, b".theorem.cache");
     let t_purge = build_purge_line(&t_cache_1);
+    let t_tail = build_line(b".theorem ", root, b"");
     push_proved_pair(
         steps,
         cid,
@@ -469,51 +474,93 @@ pub fn push_proved_crate_steps(
             name,
             b".contracts --output build/",
             name,
-            build_line(b".theorem ", root, b"").as_slice(),
+            t_tail.as_slice(),
         ),
     );
+}
+
+#[total]
+pub fn push_typing_step(steps: &mut Vec<PlanStep>, cid: usize, name: &[u8])
+    requires { specs.every_proved_preceded_by_purge steps.old }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.old ≤ length steps.new)
+    }
+{
+    let y_cache_1 = build_line(b"build/", name, b".typing.cache");
+    let y_cache_2 = build_line(b"build/", name, b".typing.cache");
+    let y_purge = build_purge_line(&y_cache_1);
+    let y_tail = build_line(b".theorem --output build/", name, b".typing");
+    push_proved_pair(
+        steps,
+        cid,
+        TAG_TYPING,
+        y_cache_1,
+        y_cache_2,
+        y_purge,
+        build_cmd7(
+            b"EXEC rattle typing --crate-name ",
+            name,
+            b" --contracts build/",
+            name,
+            b".contracts build/",
+            name,
+            y_tail.as_slice(),
+        ),
+    );
+}
+
+#[total]
+pub fn push_verdict_step(steps: &mut Vec<PlanStep>, cid: usize, name: &[u8])
+    requires { specs.every_proved_preceded_by_purge steps.old }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.old ≤ length steps.new)
+    }
+{
+    let v_cache_1 = build_line(b"build/", name, b".cache");
+    let v_cache_2 = build_line(b"build/", name, b".cache");
+    let v_purge = build_purge_line(&v_cache_1);
+    let v_tail = build_line(b".theorem --output build/", name, b"");
+    push_proved_pair(
+        steps,
+        cid,
+        TAG_VERDICT,
+        v_cache_1,
+        v_cache_2,
+        v_purge,
+        build_cmd7(
+            b"EXEC rattle verdict --crate-name ",
+            name,
+            b" --bodies build/",
+            name,
+            b".rtb build/",
+            name,
+            v_tail.as_slice(),
+        ),
+    );
+}
+
+#[total]
+pub fn push_proved_crate_steps(
+    steps: &mut Vec<PlanStep>,
+    cid: usize,
+    name: &[u8],
+    root: &[u8],
+    is_bin: bool,
+)
+    requires { specs.every_proved_preceded_by_purge steps.old }
+    ensures {
+        specs.every_proved_preceded_by_purge steps.new
+            × (length steps.old ≤ length steps.new)
+    }
+{
+    push_contracts_step(steps, cid, name, root);
+    push_theorem_step(steps, cid, name, root);
     if !is_bin {
-        let y_cache_1 = build_line(b"build/", name, b".typing.cache");
-        let y_cache_2 = build_line(b"build/", name, b".typing.cache");
-        let y_purge = build_purge_line(&y_cache_1);
-        push_proved_pair(
-            steps,
-            cid,
-            TAG_TYPING,
-            y_cache_1,
-            y_cache_2,
-            y_purge,
-            build_cmd7(
-                b"EXEC rattle typing --crate-name ",
-                name,
-                b" --contracts build/",
-                name,
-                b".contracts build/",
-                name,
-                build_line(b".theorem --output build/", name, b".typing").as_slice(),
-            ),
-        );
+        push_typing_step(steps, cid, name);
     } else {
-        let v_cache_1 = build_line(b"build/", name, b".cache");
-        let v_cache_2 = build_line(b"build/", name, b".cache");
-        let v_purge = build_purge_line(&v_cache_1);
-        push_proved_pair(
-            steps,
-            cid,
-            TAG_VERDICT,
-            v_cache_1,
-            v_cache_2,
-            v_purge,
-            build_cmd7(
-                b"EXEC rattle verdict --crate-name ",
-                name,
-                b" --bodies build/",
-                name,
-                b".rtb build/",
-                name,
-                build_line(b".theorem --output build/", name, b"").as_slice(),
-            ),
-        );
+        push_verdict_step(steps, cid, name);
     }
 }
 

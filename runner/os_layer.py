@@ -217,8 +217,14 @@ def fetch_git_rev(
         raise
 
 
-def scaffold_new_crate(name: str, root_dir: Path, is_bin: bool = False, force: bool = False) -> Path:
-    """Scaffold a guaranteed-proving starter crate with strict LF endings (Scales.toml, src/, specs/, proofs/, SKILL.md)."""
+def scaffold_new_crate(
+    name: str,
+    root_dir: Path,
+    is_bin: bool = False,
+    force: bool = False,
+    use_rs: bool = False,
+) -> Path:
+    """Scaffold a guaranteed-proving starter crate with strict LF endings (Scales.toml, src/, specs/, proofs/, SOUNDNESS.md, SKILL.md)."""
     if not SAFE_CRATE_RE.match(name):
         raise ValueError(f"{APP_NAME}: invalid crate name: {name!r}")
     crate_dir = root_dir / name
@@ -233,23 +239,36 @@ def scaffold_new_crate(name: str, root_dir: Path, is_bin: bool = False, force: b
     (crate_dir / "proofs").mkdir(parents=True, exist_ok=True)
 
     kind = "bin" if is_bin else "lib"
-    entry = "src/main.rt" if is_bin else "src/lib.rt"
+    ext = "rs" if use_rs else "rt"
+    entry = f"src/main.{ext}" if is_bin else f"src/lib.{ext}"
     (crate_dir / "Scales.toml").write_text(
         f'[package]\nname = "{name}"\nversion = "0.1.0"\nkind = "{kind}"\nroot = "{entry}"\n'
-        f'target = "x86_64-linux"\n\n[verification]\nproved = true\nrequire_e2e_proof = true\n'
+        f'target = "x86_64-linux"\n\n[build]\no3 = false\nwhole_program = false\n\n'
+        f'[verification]\nproved = true\nrequire_e2e_proof = true\n'
         f'allowed_axioms = []\nallow_unproved = []\npurge_stale_cache = true\n',
         encoding="utf-8",
         newline="\n",
     )
-    main_fn = "\n#[unconfined]\nfn main() -> u8 { 0 }\n" if is_bin else ""
-    src_body = (
-        '#! [targets("x86_64-linux")]\n\n'
-        '#[derive(Copy, Clone, Drop)]\npub struct Pair { pub a: u64, pub b: u64 }\n\n'
-        '#[total]\npub fn add_checked(p: Pair) -> u64\n'
-        '    requires { p.a + p.b ≤ 18446744073709551615 }\n'
-        '    ensures { result ≡ p.a + p.b }\n{\n    p.a + p.b\n}\n'
-        + main_fn
-    ).replace("#! [", "#![")
+    if use_rs:
+        main_fn = "\nfn main() {\n    let _ = add_checked(Pair { a: 1, b: 2 });\n}\n" if is_bin else ""
+        src_body = (
+            "// Rust-Rattle intersection starter (builds with both cargo and rattle).\n"
+            "#[derive(Copy, Clone, Debug, PartialEq, Eq)]\n"
+            "pub struct Pair {\n    pub a: u64,\n    pub b: u64,\n}\n\n"
+            "pub fn add_checked(p: Pair) -> Option<u64> {\n"
+            "    p.a.checked_add(p.b)\n}\n"
+            + main_fn
+        )
+    else:
+        main_fn = "\n#[unconfined]\nfn main() -> u8 { 0 }\n" if is_bin else ""
+        src_body = (
+            '#! [targets("x86_64-linux")]\n\n'
+            '#[derive(Copy, Clone, Drop)]\npub struct Pair { pub a: u64, pub b: u64 }\n\n'
+            '#[total]\npub fn add_checked(p: Pair) -> u64\n'
+            '    requires { p.a + p.b ≤ 18446744073709551615 }\n'
+            '    ensures { result ≡ p.a + p.b }\n{\n    p.a + p.b\n}\n'
+            + main_fn
+        ).replace("#! [", "#![")
     (crate_dir / entry).write_text(src_body, encoding="utf-8", newline="\n")
     (crate_dir / "specs" / "Lib.antt").write_text(
         f"from RattleGenerated.Prelude use ℕ, ◌+◌\nfrom Rattle.{name}.types use Pair\n\n"
@@ -262,13 +281,24 @@ def scaffold_new_crate(name: str, root_dir: Path, is_bin: bool = False, force: b
         encoding="utf-8",
         newline="\n",
     )
+    (crate_dir / "SOUNDNESS.md").write_text(
+        f"# Soundness & Verification Scope: `{name}`\n\n"
+        "## Gap A: Spec vs. Intent\n"
+        f"- Verified with Rattle + AnTT (0 crate axioms). Audit functional specs with `scales audit --spec {entry} --mutate`.\n\n"
+        "## Gap B: Model vs. Hardware / OS\n"
+        "- Inherits Rattle's x86-64-v3 and Linux syscall model assumptions.\n\n"
+        "## Gap C: Prover, Cache & Supply Chain\n"
+        "- Always purge stale `.cache` dirs before proved steps, pin `rattle_toolchain_sha256` and `unconfined_fns` in `Scales.lock`, and recheck via `scales prove --strict-core` (`antt-core --kernel both`).\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     (crate_dir / "SKILL.md").write_text(
         f"# {name} (Rattle + Scales Agent Skill)\n"
         '- Target: `#![targets("x86_64-linux")]`; all structs/enums derive `Drop`.\n'
         "- Keep business logic `#[total]` with explicit `u64` overflow `requires`.\n"
         f"- Import crate types in `specs/*.antt` via `from Rattle.{name}.types use ...`.\n"
         "- Never write vacuous `= ⊤` specs or unqualified uppercase patterns (`Some LIMIT`).\n"
-        f"- Run `scales prove` (offline, zero axioms) and `scales audit --spec {entry} --agent` before committing.\n",
+        f"- Run `scales prove` (offline, zero axioms), `scales lemmas <symbol>` on stuck goals, and `scales audit --spec {entry} --agent` before committing.\n",
         encoding="utf-8",
         newline="\n",
     )

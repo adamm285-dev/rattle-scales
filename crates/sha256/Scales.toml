@@ -1,0 +1,13 @@
+[package]
+name = "scales_sha256"
+version = "0.2.0"
+kind = "lib"
+root = "src/lib.rt"
+target = "x86_64-linux"
+
+[verification]
+proved = true
+require_e2e_proof = true
+allowed_axioms = []
+allow_unproved = []
+purge_stale_cache = true

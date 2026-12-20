@@ -1,0 +1,124 @@
+#![targets("x86_64-linux")]
+
+// End-to-end proved verification binary linking scales_u128 + scales_sha256 + scales_eth_rlp
+// compiled with -O3 --whole-program and 0 crate axioms.
+
+use std::io;
+
+#[total]
+fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+fn check_u128_vectors() -> bool {
+    let big = scales_u128::mul_u64_wide(1000000000000u64, 1000000000000u64);
+    let q_floor = scales_u128::mul_div_floor(1000000000000u64, 1000000000000u64, 300000u64);
+    let q_ceil = scales_u128::mul_div_ceil(1000000000000u64, 1000000000000u64, 300000u64);
+    let sum = scales_u128::add_u128(big, scales_u128::from_u64(42u64));
+    let diff = scales_u128::sub_u128(sum, scales_u128::from_u64(42u64));
+    diff.hi == big.hi && diff.lo == big.lo && q_ceil == q_floor + 1
+}
+
+#[total]
+fn check_sha256_vectors() -> bool {
+    let h_empty = scales_sha256::sha256_hex(b"");
+    let exp_empty = b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    if !eq_bytes(&h_empty, exp_empty) {
+        return false;
+    }
+    let h_abc = scales_sha256::sha256_hex(b"abc");
+    let exp_abc = b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    if !eq_bytes(&h_abc, exp_abc) {
+        return false;
+    }
+    let h_56 = scales_sha256::sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq");
+    let exp_56 = b"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1";
+    eq_bytes(&h_56, exp_56)
+}
+
+#[total]
+fn check_rlp_vectors() -> bool {
+    // 1. Canonical "dog"
+    let enc_dog = scales_eth_rlp::encode_bytes(b"dog");
+    if !eq_bytes(&enc_dog, &[131u8, 100u8, 111u8, 103u8]) {
+        return false;
+    }
+    match scales_eth_rlp::decode_bytes_exact(&enc_dog) {
+        Ok(dec) => {
+            if !eq_bytes(&dec, b"dog") {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    // 2. Single-byte boundary: 0x7f -> [0x7f], 0x80 -> [0x81, 0x80]
+    let enc_7f = scales_eth_rlp::encode_bytes(&[127u8]);
+    let enc_80 = scales_eth_rlp::encode_bytes(&[128u8]);
+    if !eq_bytes(&enc_7f, &[127u8]) || !eq_bytes(&enc_80, &[129u8, 128u8]) {
+        return false;
+    }
+    // 3. Long string (56 bytes -> 0xb8 0x38 + payload)
+    let long_in = b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    let enc_long = scales_eth_rlp::encode_bytes(long_in);
+    if enc_long.len() != 58 || enc_long[0] != 184u8 || enc_long[1] != 56u8 {
+        return false;
+    }
+    match scales_eth_rlp::decode_bytes_exact(&enc_long) {
+        Ok(dec_long) => {
+            if !eq_bytes(&dec_long, long_in) {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    // 4. u64 roundtrip: 0, 1024, u64::MAX
+    let enc_0 = scales_eth_rlp::encode_u64(0u64);
+    let enc_1024 = scales_eth_rlp::encode_u64(1024u64);
+    let enc_max = scales_eth_rlp::encode_u64(18446744073709551615u64);
+    if !eq_bytes(&enc_0, &[128u8]) || !eq_bytes(&enc_1024, &[130u8, 4u8, 0u8]) {
+        return false;
+    }
+    match scales_eth_rlp::decode_u64_exact(&enc_max) {
+        Ok(v) => {
+            if v != 18446744073709551615u64 {
+                return false;
+            }
+        }
+        Err(_) => return false,
+    }
+    // 5. Adversarial rejection: empty, non-canonical [0x81, 0x05], leading-zero length [0xb8, 0x00],
+    //    short-in-long [0xb8, 0x37], trailing byte, list-as-bytes [0xc0], leading-zero u64 [0x82, 0x00, 0x01]
+    if let Ok(_) = scales_eth_rlp::decode_bytes_exact(&[]) { return false; }
+    if let Ok(_) = scales_eth_rlp::decode_bytes_exact(&[129u8, 5u8]) { return false; }
+    if let Ok(_) = scales_eth_rlp::decode_bytes_exact(&[184u8, 0u8]) { return false; }
+    if let Ok(_) = scales_eth_rlp::decode_bytes_exact(&[184u8, 55u8]) { return false; }
+    if let Ok(_) = scales_eth_rlp::decode_bytes_exact(&[131u8, 100u8, 111u8, 103u8, 0u8]) { return false; }
+    if let Ok(_) = scales_eth_rlp::decode_bytes_exact(&[192u8]) { return false; }
+    if let Ok(_) = scales_eth_rlp::decode_u64_exact(&[130u8, 0u8, 1u8]) { return false; }
+    true
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let ok_u128 = check_u128_vectors();
+    let ok_sha = check_sha256_vectors();
+    let ok_rlp = check_rlp_vectors();
+    if ok_u128 && ok_sha && ok_rlp {
+        let _ = io::write(1, b"STDPACK_PROVED_OK: u128=ok sha256_nist3=ok eth_rlp_canonical=ok\n");
+        0
+    } else {
+        let _ = io::write(1, b"STDPACK_VERIFY_FAIL\n");
+        1
+    }
+}

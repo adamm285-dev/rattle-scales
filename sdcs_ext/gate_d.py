@@ -7,6 +7,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from runner.workspace_intel import find_lemma_hints_for_log
+
 GOAL_RE = re.compile(r"^\s*goal\s+([^\s:]+)\s*:?(.*)$")
 ERROR_RE = re.compile(r"^(error(?:\[[^\]]+\])?:.*)$")
 COUNTEREX_RE = re.compile(r"(?:counterexample|falsified|breaks? with)\s*:?\s*(.+)$", re.IGNORECASE)
@@ -21,6 +23,7 @@ class DistilledReport:
     missing_facts: list[str] = field(default_factory=list)
     counterexamples: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    lemma_hints: list[str] = field(default_factory=list)
     archive_path: str = ""
 
     def to_json(self) -> str:
@@ -37,11 +40,17 @@ class DistilledReport:
             lines.append(f"  missing: {m}")
         for c in self.counterexamples[:5]:
             lines.append(f"  counterexample: {c}")
+        for h in self.lemma_hints[:5]:
+            lines.append(f"  hint: {h}")
         return "\n".join(lines)
 
 
-def distill_antt_log(raw_log: str, archive_path: Path) -> DistilledReport:
-    """Archive 100% of raw AnTT output to disk and emit a compact structured schema."""
+def distill_antt_log(
+    raw_log: str,
+    archive_path: Path,
+    workspace_dir: Path | None = None,
+) -> DistilledReport:
+    """Archive 100% of raw AnTT output to disk and emit a compact structured schema with optional lemma hints."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
     archive_path.write_text(raw_log, encoding="utf-8")
 
@@ -61,6 +70,11 @@ def distill_antt_log(raw_log: str, archive_path: Path) -> DistilledReport:
             missing.append(m.group(1).strip())
 
     status = "PASS" if not errors and not goals else "FAIL"
+    hints = (
+        find_lemma_hints_for_log(workspace_dir, goals, missing, errors, limit=5)
+        if (status == "FAIL" and workspace_dir is not None)
+        else []
+    )
     return DistilledReport(
         status=status,
         error_count=len(errors),
@@ -68,5 +82,6 @@ def distill_antt_log(raw_log: str, archive_path: Path) -> DistilledReport:
         missing_facts=missing,
         counterexamples=counterexamples,
         errors=errors[:10],
+        lemma_hints=hints,
         archive_path=str(archive_path),
     )

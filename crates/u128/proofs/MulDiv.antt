@@ -1,0 +1,95 @@
+from Prim.Native.Nat use suc, zero
+from native.Nat use pow-suc, pow-add, mul_assoc, mul_comm, add-mul, mul-add
+from RattleGenerated.Prelude use ThisTarget, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌, ◌≡◌
+mod MulDiv ⦃this_target : ThisTarget⦄ where
+
+from Rattle.scales_u128.crate.needs use
+    mul_div_floor-overflow_mul-q-goal,
+    mul_div_floor-loop-bit-preserved-goal
+
+pub pow2_pos : (n : ℕ) → 1 ≤ 2 ^ n
+pow2_pos zero = omega
+pow2_pos (suc n) = omega (pow2_pos n, pow-suc 2 n)
+
+pub pow2_step : (n : ℕ) → 0 < n → 2 ^ n ≡ 2 * 2 ^ (n - 1)
+pow2_step zero h = absurd (omega h)
+pow2_step (suc n) _ = grind_qf (pow-suc 2 n)
+
+pub mul_lt_cancel_r : (x y c : ℕ) → x * c < y * c → x < y
+mul_lt_cancel_r x y c h = grind h
+
+pub mul2_div_mul2 : (x d : ℕ) → 0 < d → (x * 2) / (2 * d) ≡ x / d
+mul2_div_mul2 x d hd = grind hd
+
+pub mul2_mod_mul2 : (x d : ℕ) → 0 < d → x % d ≡ 0 → (x * 2) % (2 * d) ≡ 0
+mul2_mod_mul2 x d hd h0 = grind (hd, h0)
+
+pub pow2_dvd_half : (k : ℕ) → k ≤ 63 → 9223372036854775808 % (2 ^ k) ≡ 0
+pow2_dvd_half k hk = grind (pow-add 2 k (63 - k), pow2_pos k, hk)
+
+pub mod_mod_zero : (x m d : ℕ) → x < 2 * m → 0 < m → 0 < d → m % d ≡ 0 → x % d ≡ 0 → (x % m) % d ≡ 0
+mod_mod_zero x m d hx hm hd hmd hxd = grind (hx, hm, hd, hmd, hxd)
+
+pub scale_step : (q1 r1 q0 r0 c carry p : ℕ) → q1 * c + r1 ≡ (q0 * c + r0) * 2 + carry → (q1 * p) * c + r1 * p ≡ (q0 * (2 * p)) * c + r0 * (2 * p) + carry * p
+scale_step q1 r1 q0 r0 c carry p h =
+    grind (
+        h,
+        add-mul (q1 * c) r1 p,
+        add-mul ((q0 * c + r0) * 2) carry p,
+        add-mul (q0 * c) r0 (2 * p),
+        mul_assoc (q0 * c + r0) 2 p,
+        mul_assoc q1 c p,
+        mul_assoc q1 p c,
+        mul_comm c p,
+        mul_assoc q0 c (2 * p),
+        mul_assoc q0 (2 * p) c,
+        mul_comm c (2 * p)
+    )
+
+pub div_unique : (d q1 r1 q2 r2 : ℕ) → r1 < d → r2 < d → d * q1 + r1 ≡ d * q2 + r2 → q1 ≡ q2
+div_unique d q1 r1 q2 r2 hr1 hr2 heq = grind (hr1, hr2, heq)
+
+pub div_split : (x d p : ℕ) → 0 < d → 0 < p → x < 2 * (d * p) → (x / (d * p)) * p + (x % (d * p)) / d ≡ x / d
+div_split x d p hd hp hx =
+    let h1 : d * ((x / (d * p)) * p + (x % (d * p)) / d) + (x % (d * p)) % d ≡ d * (x / d) + x % d =
+        grind (
+            hd, hp, hx,
+            mul-add d ((x / (d * p)) * p) (x % (d * p) / d),
+            mul_assoc d (x / (d * p)) p,
+            mul_comm (x / (d * p)) p,
+            mul_assoc d p (x / (d * p))
+        ) in
+    div_unique d ((x / (d * p)) * p + (x % (d * p)) / d) ((x % (d * p)) % d) (x / d) (x % d) (grind hd) (grind hd) h1
+
+pub mul_div_floor-overflow_mul-q {𝓁} : mul_div_floor-overflow_mul-q-goal {𝓁}
+mul_div_floor-overflow_mul-q known =
+    grind (
+        pow2_step known.loop-bit.bit known.loop-bit-test.is,
+        pow2_pos (known.loop-bit.bit - 1)
+    )
+
+pub mul_div_floor-loop-bit-preserved {𝓁} : mul_div_floor-loop-bit-preserved-goal {𝓁}
+mul_div_floor-loop-bit-preserved known =
+    let s1 = pow2_step known.loop-bit.bit known.loop-bit-test.is in
+    let p1 = pow2_pos (known.loop-bit.bit - 1) in
+    let s2 = pow2_step (64 - known.bit.result) (omega (known.loop-bit.invariant.0, known.bit.is, known.loop-bit-test.is)) in
+    let p2 = pow2_pos (64 - known.loop-bit.bit) in
+    let dh = pow2_dvd_half (64 - known.loop-bit.bit) (omega (known.loop-bit.invariant.0, known.loop-bit-test.is)) in
+    let m2 = mul2_mod_mul2 (known.loop-bit.rem_lo % 9223372036854775808) (2 ^ (64 - known.loop-bit.bit)) p2
+        (mod_mod_zero known.loop-bit.rem_lo 9223372036854775808 (2 ^ (64 - known.loop-bit.bit)) (omega known.ranges-loop-bit.rem_lo) omega p2 dh known.loop-bit.invariant.3) in
+    let d2 = mul2_div_mul2 (known.loop-bit.rem_lo % 9223372036854775808) (2 ^ (64 - known.loop-bit.bit)) p2 in
+    let hsplit = pow-add 2 (64 - known.loop-bit.bit) (known.loop-bit.bit - 1) in
+    let ds = div_split known.loop-bit.rem_lo (2 ^ (64 - known.loop-bit.bit)) (2 ^ known.bit.result) p2 (pow2_pos known.bit.result) (grind (hsplit, known.ranges-loop-bit.rem_lo, known.bit.is, known.loop-bit.invariant.0, known.loop-bit-test.is)) in
+    let step : (known.if-top-eq1.q * known.args.c + known.if-top-eq1.rem_hi
+            ≡ (known.loop-bit.q * known.args.c + known.loop-bit.rem_hi) * 2 + known.carry.result) =
+        grind in
+    let scaled = scale_step known.if-top-eq1.q known.if-top-eq1.rem_hi known.loop-bit.q known.loop-bit.rem_hi known.args.c known.carry.result (2 ^ known.bit.result) step in
+    let cons : ((known.if-top-eq1.q * 2 ^ known.bit.result) * known.args.c
+            + known.if-top-eq1.rem_hi * 2 ^ known.bit.result
+            + known.rem_lo.result / 2 ^ (64 - known.bit.result)
+            ≡ known.args.a * known.args.b) =
+        grind (s1, p1, s2, p2, dh, d2, hsplit, ds, scaled) in
+    let q_bound : (known.if-top-eq1.q * 2 ^ known.bit.result < 2 ^ 64) =
+        mul_lt_cancel_r (known.if-top-eq1.q * 2 ^ known.bit.result) (2 ^ 64) known.args.c
+            (omega (cons, known.requires.1)) in
+    grind (s1, p1, s2, p2, m2, cons, q_bound)

@@ -1,0 +1,46 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌≡◌
+from Rattle.scales_sha256.crate.given use
+    pad_message-given,
+    expand_schedule-given,
+    compress_block-given,
+    sha256_bytes-given,
+    sha256_hex-given
+
+abbrev pub pad_message {𝓁} : pad_message-given {𝓁, _}
+pad_message = record {
+    loop-i = λ now. (now.i ≤ now.n) × (length now.out ≡ now.i);
+    loop-i-measure = λ now. now.n - now.i;
+    loop-z = λ now. (now.z ≤ now.zero_pad) × (length now.out ≡ now.n + 1 + now.z);
+    loop-z-measure = λ now. now.zero_pad - now.z
+}
+
+abbrev pub expand_schedule {𝓁} : expand_schedule-given {𝓁, _}
+expand_schedule = record {
+    loop-i = λ now. now.i ≤ 16;
+    loop-i-measure = λ now. 16 - now.i;
+    loop-j = λ now. (16 ≤ now.j) × (now.j ≤ 64);
+    loop-j-measure = λ now. 64 - now.j
+}
+
+abbrev pub compress_block {𝓁} : compress_block-given {𝓁, _}
+compress_block = record {
+    loop-r = λ now. now.r ≤ 64;
+    loop-r-measure = λ now. 64 - now.r
+}
+
+abbrev pub sha256_bytes {𝓁} : sha256_bytes-given {𝓁, _}
+sha256_bytes = record {
+    loop-off = λ now. (now.off ≤ now.total) × (now.off % 64 ≡ 0);
+    loop-off-measure = λ now. now.total - now.off;
+    loop-k = λ now. now.k ≤ 8;
+    loop-k-measure = λ now. 8 - now.k
+}
+
+abbrev pub sha256_hex {𝓁} : sha256_hex-given {𝓁, _}
+sha256_hex = record {
+    loop-i = λ now. (now.i ≤ 32) × (length now.hex ≡ now.i * 2);
+    loop-i-measure = λ now. 32 - now.i
+}

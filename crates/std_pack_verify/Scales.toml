@@ -1,0 +1,22 @@
+[package]
+name = "std_pack_verify"
+version = "0.2.0"
+kind = "bin"
+root = "src/main.rt"
+target = "x86_64-linux"
+
+[build]
+o3 = true
+whole_program = true
+
+[verification]
+proved = true
+require_e2e_proof = true
+allowed_axioms = []
+allow_unproved = []
+purge_stale_cache = true
+
+[dependencies]
+scales_u128 = { path = "../u128" }
+scales_sha256 = { path = "../sha256" }
+scales_eth_rlp = { path = "../eth_rlp" }

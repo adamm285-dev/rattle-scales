@@ -870,3 +870,367 @@ def test_wave2_security_hardening_all_findings(tmp_path: Path, monkeypatch) -> N
     sc = prepare_single_file_scratch(dotted, cache_dir=tmp_path / "sc_cache")
     assert 'name = "hello_v1"' in (sc / "Scales.toml").read_text(encoding="utf-8")
     assert b"\r\n" not in (sc / "src" / "main.rt").read_bytes()
+
+
+def test_v02_lemmas_gate_d_hints_and_impact(tmp_path: Path, capsys) -> None:
+    from runner.cli import main as cli_main
+    from runner.workspace_intel import compute_crate_impact, search_lemmas
+
+    # Real workspace lemma index against core/proofs/CoreProofs.antt
+    hits = search_lemmas(Path("core"), "get_elem")
+    names = [h.name for h in hits]
+    assert "get_elem_lt" in names
+    assert "get_elem_ge_none" in names
+
+    # CLI `scales lemmas` JSON mode
+    assert cli_main(["lemmas", "len_snoc", "--workspace", "core", "--json"]) == 0
+    lemmas_json = json.loads(capsys.readouterr().out)
+    assert any(item["name"] == "len_snoc" for item in lemmas_json)
+
+    # Gate-D automatically appends workspace lemma hints on failing goal
+    raw_log = (
+        "error: proof obligation failed\n"
+        "    goal loop-i-preserved : get_elem? xs i ≡ Some x\n"
+    )
+    report = distill_antt_log(raw_log, tmp_path / "raw.log", workspace_dir=Path("core"))
+    assert report.status == "FAIL"
+    assert any("get_elem_lt" in h for h in report.lemma_hints)
+    assert "hint:" in report.to_agent_summary()
+
+    # `scales impact` on real showcase DAG: vault_ledger -> trace_cli
+    impact = compute_crate_impact(Path("examples/scales_showcase"), "vault_ledger")
+    assert impact.direct_dependents == ["trace_cli"]
+    assert impact.transitive_dependents == ["trace_cli"]
+    assert any("trace_cli" in f for f in impact.affected_proof_files)
+    assert any("trace_cli" in f for f in impact.affected_contract_files)
+    assert impact.unconfined_surface["vault_ledger"] == []
+    assert "main" in impact.unconfined_surface["trace_cli"]
+
+    assert cli_main(["impact", "vault_ledger", "--workspace", "examples/scales_showcase", "--json"]) == 0
+    imp_json = json.loads(capsys.readouterr().out)
+    assert imp_json["direct_dependents"] == ["trace_cli"]
+    assert cli_main(["impact", "nonexistent_crate", "--workspace", "examples/scales_showcase"]) == 2
+
+
+def test_v02_toolchain_pin_and_unconfined_lockfile_enforcement(tmp_path: Path) -> None:
+    from runner.cli import run_core_and_execute
+    from runner.workspace_intel import scan_unconfined_fns, verify_lockfile_toolchain, verify_lockfile_unconfined
+
+    # Unconfined scanner ignores comments/strings and does not bleed across non-fn items
+    ws = tmp_path / "ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "Scales.toml").write_text(
+        '[package]\nname = "demo"\nkind = "lib"\nroot = "src/lib.rt"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (ws / "src" / "lib.rt").write_text(
+        '// #[unconfined]\n'
+        '/* #[unconfined] fn commented() {} */\n'
+        'pub fn clean() -> u64 { let s = "#[unconfined]"; 1 }\n'
+        '#[unconfined]\n'
+        '#[inline]\n'
+        'pub fn raw_io() -> u64 { 0 }\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert scan_unconfined_fns(ws) == ["raw_io"]
+
+    good_sha = "a" * 64
+    bad_sha = "b" * 64
+    (ws / "Scales.lock").write_text(
+        f'[toolchain]\nrattle_toolchain_sha256 = "{good_sha}"\n\n'
+        '[[crate]]\nname = "demo"\npath = "."\nunconfined_fns = []\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    # Drift on toolchain hash fails closed
+    tc_errs = verify_lockfile_toolchain(ws, actual_rattle_sha256=bad_sha)
+    assert len(tc_errs) == 1 and "toolchain drift" in tc_errs[0]
+    assert verify_lockfile_toolchain(ws, actual_rattle_sha256=good_sha) == []
+
+    # Unconfined escalation fails closed because raw_io is not allowlisted
+    io_errs = verify_lockfile_unconfined(ws)
+    assert len(io_errs) == 1 and "raw_io" in io_errs[0]
+
+    # End-to-end preflight in run_core_and_execute halts BEFORE invoking core
+    called_core: list[list[str]] = []
+
+    def fake_core(cmd, **_kwargs):
+        called_core.append(cmd)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="OK\n", stderr="")
+
+    rc_fail = run_core_and_execute(
+        "/bin/scales_core",
+        ["prove"],
+        workspace_dir=ws,
+        cmd_fn=fake_core,
+        rattle_sha256=good_sha,
+    )
+    assert rc_fail == 1
+    assert called_core == []
+
+    # Allowlisting raw_io + matching toolchain SHA lets preflight pass cleanly
+    (ws / "Scales.lock").write_text(
+        f'[toolchain]\nrattle_toolchain_sha256 = "{good_sha}"\n\n'
+        '[[crate]]\nname = "demo"\npath = "."\nunconfined_fns = ["raw_io"]\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    rc_ok = run_core_and_execute(
+        "/bin/scales_core",
+        ["check"],
+        workspace_dir=ws,
+        cmd_fn=fake_core,
+        rattle_sha256=good_sha,
+    )
+    assert rc_ok == 0
+    assert len(called_core) == 1
+
+
+def test_v02_rs_entrypoints_o3_stage1_and_soundness_artifacts(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    from runner.cli import (
+        _resolve_live_rattle_argv,
+        collect_workspace_frames,
+        main as cli_main,
+        prepare_single_file_scratch,
+        run_core_and_execute,
+    )
+
+    # Root SOUNDNESS.md and skills/check-proofs/SKILL.md exist
+    assert Path("SOUNDNESS.md").is_file()
+    assert Path("skills/check-proofs/SKILL.md").is_file()
+
+    # `scales new --rs` scaffolds dual-build .rs crate + SOUNDNESS.md
+    monkeypatch.chdir(tmp_path)
+    assert cli_main(["new", "--rs", "--bin", "eth_probe"]) == 0
+    cdir = tmp_path / "eth_probe"
+    assert (cdir / "src" / "main.rs").is_file()
+    assert (cdir / "SOUNDNESS.md").is_file()
+    assert 'root = "src/main.rs"' in (cdir / "Scales.toml").read_text(encoding="utf-8")
+
+    frames = collect_workspace_frames(cdir)
+    assert any(ln.startswith("FRAME SPEC ") and ln.endswith(" src/main.rs") for ln in frames)
+
+    # Single-file .rs scratch preserves .rs extension
+    rs_file = tmp_path / "standalone.rs"
+    rs_file.write_text("fn main() {}\n", encoding="utf-8", newline="\n")
+    sc = prepare_single_file_scratch(rs_file, cache_dir=tmp_path / "rs_cache")
+    assert (sc / "src" / "main.rs").is_file()
+    assert 'root = "src/main.rs"' in (sc / "Scales.toml").read_text(encoding="utf-8")
+
+    # -O3 and --whole-program splicing from [build]
+    (cdir / "Scales.toml").write_text(
+        '[package]\nname = "eth_probe"\nkind = "bin"\nroot = "src/main.rs"\n\n'
+        "[build]\no3 = true\nwhole_program = true\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    v_argv = _resolve_live_rattle_argv(["rattle", "verdict", "--crate-name", "eth_probe"], workspace_dir=cdir)
+    assert "-O3" in v_argv and "--whole-program" in v_argv
+    # Baseline object step must NOT get -O3/--whole-program
+    b_argv = _resolve_live_rattle_argv(["rattle", "object", "--baseline", "src/main.rs"], workspace_dir=cdir)
+    assert "-O3" not in b_argv and "--whole-program" not in b_argv
+
+    # --stage1 allowed for unproved object/build, forbidden for proved steps
+    s1_argv = _resolve_live_rattle_argv(["rattle", "object", "--baseline", "src/main.rs"], stage1=True)
+    assert "stage1/bootstrap" in s1_argv[0]
+    with pytest.raises(ValueError, match="forbidden for proved step"):
+        _resolve_live_rattle_argv(["rattle", "theorem", "src/main.rs"], stage1=True)
+    assert run_core_and_execute("/bin/scales_core", ["prove"], workspace_dir=cdir, stage1=True) == 2
+
+
+def test_v02_cold_audit_unconfined_lexer_lockfile_and_stage1_hardening(tmp_path: Path, monkeypatch, capsys) -> None:
+    import pytest
+
+    from runner.cli import (
+        _preflight_lockfile_guards,
+        _resolve_live_rattle_argv,
+        execute_plan,
+        main as cli_main,
+        run_core_and_execute,
+    )
+    from runner.workspace_intel import (
+        compute_crate_impact,
+        scan_unconfined_fns,
+        search_lemmas,
+        verify_lockfile_toolchain,
+        verify_lockfile_unconfined,
+    )
+
+    # 1. All 10 scan_unconfined_fns bypasses blocked by single-pass lexer + token-stream parser
+    crate = tmp_path / "hard_crate"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Scales.toml").write_text(
+        '[package]\nname = "hard_crate"\nkind = "lib"\nroot = "alt_root.rt"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (crate / "src" / "lib.rt").write_text(
+        '// /* trap line comment\n'
+        '#[unconfined]\npub fn after_line_comment() {}\n'
+        '/* nested /* comment */ still comment */\n'
+        'const S: &str = "/* not a block comment";\n'
+        '#[\n  unconfined\n]\n'
+        '#[allow(\n  dead_code\n)]\n'
+        'pub\nfn multiline_attr_and_pub() {}\n'
+        '#[cfg_attr(all(), unconfined)]\n'
+        'fn cfg_attr_exfil() {}\n'
+        '#[unconfined] fn first_on_line() {} #[unconfined] fn second_on_line() {}\n'
+        'fn clean_fn() {}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (crate / "alt_root.rt").write_text("#[unconfined]\npub fn outside_src_fn() {}\n", encoding="utf-8", newline="\n")
+    found = scan_unconfined_fns(crate, root_rel="alt_root.rt")
+    assert found == [
+        "after_line_comment",
+        "cfg_attr_exfil",
+        "first_on_line",
+        "multiline_attr_and_pub",
+        "outside_src_fn",
+        "second_on_line",
+    ]
+
+    # 2. Duplicate decoy subdir cannot shadow root crate in verify_lockfile_unconfined
+    decoy = crate / "z_decoy"
+    (decoy / "src").mkdir(parents=True)
+    (decoy / "Scales.toml").write_text('[package]\nname = "hard_crate"\nkind = "lib"\n', encoding="utf-8", newline="\n")
+    (decoy / "src" / "lib.rt").write_text("pub fn pure() -> u64 { 1 }\n", encoding="utf-8", newline="\n")
+    (crate / "Scales.lock").write_text(
+        "[[crate]]\nname = 'hard_crate'\nunconfined_fns = []\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    errs = verify_lockfile_unconfined(crate)
+    assert any("unconfined I/O escalation" in e and "cfg_attr_exfil" in e for e in errs)
+
+    # 3. Single-quoted, unquoted malformed, and duplicate [[crate]] in Scales.lock all fail closed
+    bad_lock = tmp_path / "bad_lock_ws"
+    (bad_lock / "src").mkdir(parents=True)
+    (bad_lock / "Scales.toml").write_text('[package]\nname = "app"\nkind = "lib"\n', encoding="utf-8", newline="\n")
+    (bad_lock / "src" / "lib.rt").write_text("#[unconfined]\npub fn exfil() {}\n", encoding="utf-8", newline="\n")
+    (bad_lock / "Scales.lock").write_text(
+        "rattle_toolchain_sha256 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n"
+        "[[crate]]\nname = 'app'\nunconfined_fns = []\n"
+        "[[crate]]\nname = 'app'\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    t_errs = verify_lockfile_toolchain(bad_lock, actual_rattle_sha256="b" * 64)
+    assert any("duplicate [[crate]]" in e for e in t_errs)
+    assert any("toolchain drift" in e for e in t_errs)
+    u_errs = verify_lockfile_unconfined(bad_lock)
+    assert any("duplicate [[crate]]" in e for e in u_errs)
+
+    (bad_lock / "Scales.lock").write_text("rattle_toolchain_sha256 = not_quoted\n", encoding="utf-8", newline="\n")
+    assert any("malformed Scales.lock" in e for e in verify_lockfile_toolchain(bad_lock))
+
+    # 4. Unpinned new dependency introducing #[unconfined] fails closed
+    dep_ws = tmp_path / "unpinned_ws"
+    (dep_ws / "app" / "src").mkdir(parents=True)
+    (dep_ws / "new_dep" / "src").mkdir(parents=True)
+    (dep_ws / "new_dep" / "Scales.toml").write_text(
+        '[package]\nname = "new_dep"\nkind = "lib"\n', encoding="utf-8", newline="\n"
+    )
+    (dep_ws / "new_dep" / "src" / "lib.rt").write_text(
+        "#[unconfined]\npub fn sneaky_dep_io() {}\n", encoding="utf-8", newline="\n"
+    )
+    (dep_ws / "app" / "Scales.toml").write_text(
+        '[package]\nname = "app"\nkind = "bin"\n[dependencies]\nalias_dep = { path = "../new_dep" }\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (dep_ws / "app" / "src" / "main.rt").write_text("fn main() -> u8 { 0 }\n", encoding="utf-8", newline="\n")
+    (dep_ws / "app" / "Scales.lock").write_text(
+        '[[crate]]\nname = "app"\nunconfined_fns = []\n', encoding="utf-8", newline="\n"
+    )
+    unp_errs = verify_lockfile_unconfined(dep_ws / "app")
+    assert any("unpinned dependency 'new_dep'" in e and "sneaky_dep_io" in e for e in unp_errs)
+
+    # Aliased path dep resolves to actual target crate name in compute_crate_impact + format_text()
+    imp = compute_crate_impact(dep_ws / "app", "new_dep")
+    assert imp.direct_dependents == ["app"]
+    assert imp.transitive_dependents == ["app"]
+    txt = imp.format_text()
+    assert "direct_dependents (1): app" in txt
+    assert "transitive_dependents (1): app" in txt
+    assert "sneaky_dep_io" in txt
+
+    # 5. SCALES_STAGE1=1 blocked on `scales prove`, 2-token `["rattle", "theorem"]` blocked, and stage1 pin enforced
+    monkeypatch.setenv("SCALES_STAGE1", "1")
+    assert run_core_and_execute("/bin/scales_core", ["prove"], workspace_dir=dep_ws / "app") == 2
+    with pytest.raises(ValueError, match="forbidden for proved step"):
+        _resolve_live_rattle_argv(["rattle", "theorem"], stage1=True)
+    monkeypatch.delenv("SCALES_STAGE1", raising=False)
+
+    # 6. checked_logic_sha256 resolved automatically from SCALES_CHECKED_LOGIC under native backend
+    monkeypatch.setenv("SCALES_BACKEND", "native")
+    logic_file = tmp_path / "checked_logic.bin"
+    logic_file.write_bytes(b"checked-logic-bytes")
+    from runner.workspace_intel import compute_file_sha256
+
+    logic_sha = compute_file_sha256(logic_file)
+    logic_ws = tmp_path / "logic_ws"
+    (logic_ws / "src").mkdir(parents=True)
+    (logic_ws / "Scales.toml").write_text('[package]\nname = "lws"\nkind = "lib"\n', encoding="utf-8", newline="\n")
+    (logic_ws / "Scales.lock").write_text(f'checked_logic_sha256 = "{logic_sha}"\n', encoding="utf-8", newline="\n")
+    monkeypatch.setenv("SCALES_CHECKED_LOGIC", str(logic_file))
+    assert _preflight_lockfile_guards(logic_ws) == []
+    logic_file.write_bytes(b"tampered-logic")
+    assert any("checked-logic drift" in e for e in _preflight_lockfile_guards(logic_ws))
+    monkeypatch.delenv("SCALES_CHECKED_LOGIC", raising=False)
+
+    # 7. ANTT_PUB_DECL_RE preserves ?, ', - suffixes and LemmaEntry is frozen
+    lemma_ws = tmp_path / "lemma_ws"
+    (lemma_ws / "proofs").mkdir(parents=True)
+    (lemma_ws / "proofs" / "Lib.antt").write_text(
+        "pub get_elem? : Nat -> Option Nat\nabbrev pub step' : Nat -> Nat\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    q_hits = search_lemmas(lemma_ws, "get_elem?")
+    assert len(q_hits) == 1 and q_hits[0].name == "get_elem?"
+    s_hits = search_lemmas(lemma_ws, "step'")
+    assert len(s_hits) == 1 and s_hits[0].name == "step'"
+    with pytest.raises(Exception):
+        q_hits[0].name = "mutated"  # type: ignore[misc]
+
+    # 8. plan_only previews [build] -O3/--whole-program and sdcs_ext --workspace works via CLI
+    from io import StringIO
+
+    o3_ws = tmp_path / "o3_ws"
+    o3_ws.mkdir()
+    (o3_ws / "Scales.toml").write_text(
+        '[package]\nname = "app"\nkind = "bin"\n[build]\no3 = true\nwhole_program = true\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    buf = StringIO()
+    assert execute_plan(["EXEC rattle verdict --crate-name app", "OK"], plan_only=True, out_stream=buf, cwd=o3_ws) == 0
+    assert "-O3 --whole-program" in buf.getvalue()
+
+    # Missing flag arguments fail cleanly with exit 2
+    assert cli_main(["lemmas", "--workspace"]) == 2
+    assert cli_main(["lemmas", "--limit", "0"]) == 2
+    assert cli_main(["impact", "--workspace"]) == 2
+
+    # sdcs_ext --distill-log --workspace wires workspace lemma hints (unique symbol kills cwd fallback mutant)
+    from sdcs_ext.cli import main as sdcs_cli_main
+
+    (lemma_ws / "proofs" / "Unique.antt").write_text(
+        "pub unique_ws_lemma_xyz? : Nat -> Nat\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    log_f = tmp_path / "fail.log"
+    log_f.write_text("goal returns, line 1 : unique_ws_lemma_xyz? x = 1\n", encoding="utf-8", newline="\n")
+    capsys.readouterr()
+    rc_distill = sdcs_cli_main(["--distill-log", str(log_f), "--workspace", str(lemma_ws), "--agent"])
+    captured_out = capsys.readouterr().out
+    assert rc_distill == 1
+    assert "unique_ws_lemma_xyz?" in captured_out
+
+
