@@ -1,15 +1,47 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "scales-rattle"
-version = "0.3.0"
-description = "Verified package manager, multi-crate build planner, and adversarial spec auditor for Anthropic's Rattle"
+name = "rattle-scales"
+version = "0.3.1"
+description = "Zero-Bazel package manager, formally proved build planner, and adversarial spec auditor for Anthropic's Rattle"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
+authors = [{ name = "adamm285-dev" }]
+keywords = [
+    "rattle",
+    "antt",
+    "formal-verification",
+    "package-manager",
+    "proof-assistant",
+    "spec-audit",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Quality Assurance",
+]
 
 [project.scripts]
 scales = "runner.cli:main"
+rattle-scales = "runner.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/adamm285-dev/rattle-scales"
+Repository = "https://github.com/adamm285-dev/rattle-scales"
+Documentation = "https://adamm285-dev.github.io/rattle-scales/"
+Issues = "https://github.com/adamm285-dev/rattle-scales/issues"
+Releases = "https://github.com/adamm285-dev/rattle-scales/releases"
 
 [tool.setuptools.packages.find]
 include = ["runner*", "sdcs_ext*"]

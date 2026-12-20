@@ -192,7 +192,8 @@ def build_backend_cmd(
         return ["wsl", "-d", DEFAULT_WSL_DISTRO, "-u", "root", "-e"] + cmd
     if backend == "docker":
         mount_dir = str((cwd or Path.cwd()).resolve())
-        return ["docker", "run", "--rm", "-i", "-v", f"{mount_dir}:/work", "-w", "/work", "scales-rattle:latest"] + cmd
+        image = os.environ.get("SCALES_DOCKER_IMAGE", "rattle-scales:latest").strip() or "rattle-scales:latest"
+        return ["docker", "run", "--rm", "-i", "-v", f"{mount_dir}:/work", "-w", "/work", image] + cmd
     return cmd
 
 
