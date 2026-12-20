@@ -27,7 +27,7 @@ VACUOUS_EQ_RE = re.compile(r"=\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*$
 VACUOUS_BRACE_RE = re.compile(r"\{\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*\}")
 VACUOUS_BOT_REQ_RE = re.compile(r"\brequires\s*\{\s*\(*\s*⊥\s*\)*\s*\}")
 MULTILINE_VACUOUS_BLOCK_RE = re.compile(
-    r"\b(?:ensures(?:\s+(?:ok|err))?|requires)\s*\{\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*\}",
+    r"\b(?:ensures(?:\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s+[A-Za-z_][A-Za-z0-9_]*)?|requires|panics_only_if)\s*\{\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*\}",
     re.DOTALL,
 )
 MULTILINE_VACUOUS_EQ_RE = re.compile(r"=\s*\n\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*(?:\n|$)")
@@ -45,7 +45,15 @@ PATTERN_QUOTED_TRAP_RE = re.compile(r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+(?:'[^'
 UNSAFE_BLOCK_RE = re.compile(r"(?<![A-Za-z0-9_])unsafe\s*\{")
 EXTERN_ABI_RE = re.compile(r"(?<![A-Za-z0-9_])extern\s+\"")
 OOM_ESCAPE_RE = re.compile(r"\b(?:from_elem\s*\([^)]*,\s*(?:!0(?:usize)?|usize::MAX)\s*\)|out_of_memory\s*\(\s*\))")
-CLAUSE_HEAD_RE = re.compile(r"\b(requires|ensures|always|spec)(?:\s+(ok|err|io))?\s*\{")
+HASHMAP_FIXED_SEED_RE = re.compile(r"\b(?:HashMap|HashSet)\s*::\s*new\s*\(\s*\)")
+FORBID_UNSAFE_RE = re.compile(r"#!?\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]")
+CLAUSE_HEAD_RE = re.compile(
+    r"\b(requires|ensures|always|spec|total_if|panics_only_if|canceled|ghost)"
+    r"(?:\s+([A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?))?\s*\{"
+)
+_NON_CLAUSE_PREFIX_RE = re.compile(r"(?:\b(?:if|while|match|return|let)\s*|(?:&&|\|\||!|=|\(|,|:)\s*)$")
+_VACUOUS_TOP_ONLY_RE = re.compile(r"^\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*$")
+_VACUOUS_BOT_ONLY_RE = re.compile(r"^\s*\(*\s*⊥\s*\)*\s*$")
 FN_KEYWORD_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 SPACELESS_OP_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*\+[A-Za-z0-9_]+|[0-9]+\+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*∷\[)"
@@ -197,7 +205,7 @@ def _looks_like_antt(spec_text: str, filename: str = "") -> bool:
 
 
 def _iter_balanced_clauses(text: str) -> list[tuple[str, str, str, int]]:
-    """Extract (kind, qualifier, body, start_offset) for requires/ensures/always/spec blocks with nested brace support."""
+    """Extract (kind, qualifier, body, start_offset) for Rattle contract blocks with nested brace support."""
     out: list[tuple[str, str, str, int]] = []
     n = len(text)
     pos = 0
@@ -206,7 +214,12 @@ def _iter_balanced_clauses(text: str) -> list[tuple[str, str, str, int]]:
         if not m:
             break
         kind = m.group(1)
-        qual = m.group(2) or ""
+        if kind in ("canceled", "ghost", "total_if", "panics_only_if") and _NON_CLAUSE_PREFIX_RE.search(
+            text[max(0, m.start() - 24) : m.start()]
+        ):
+            pos = m.end()
+            continue
+        qual = re.sub(r"\s+", " ", (m.group(2) or "").strip())
         brace_open = m.end() - 1
         depth = 1
         k = brace_open + 1
@@ -358,6 +371,14 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
                     break
         if not is_antt and OOM_ESCAPE_RE.search(code):
             findings.append(f"OOM_ESCAPE line {idx}: forced OOM/abort call bypasses postcondition verification")
+        if not is_antt and HASHMAP_FIXED_SEED_RE.search(code):
+            findings.append(
+                f"HASHMAP_FIXED_SEED line {idx}: Rattle stdlib HashMap/HashSet::new() uses a fixed public seed (HashDoS hazard on untrusted keys)"
+            )
+        if not is_antt and FORBID_UNSAFE_RE.search(code):
+            findings.append(
+                f"FORBID_UNSAFE_STRIPPED line {idx}: Rattle's Rust dialect silently ignores #[forbid(unsafe_code)]"
+            )
         if is_antt and OPAQUE_EQ_RE.search(code):
             findings.append(f"OPAQUE_EQUALITY line {idx}: propositional ≡ on interior-mutable/opaque type is vacuous")
         if is_antt and SPACELESS_OP_RE.search(code):
@@ -405,7 +426,11 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
                     )
             if kind == "spec" and re.search(r"\brequires\b", body) and re.search(r"\bensures\b", body):
                 findings.append("SILENT_TOTAL_DROP: `spec { ... requires ... ensures ... }` overrides crate-level `#![total]`/`#![never_panics]`")
-            if qual == "io" and owner_name and owner_name != "main":
+            if kind == "total_if" and _VACUOUS_BOT_ONLY_RE.match(_strip_antt_comments(body)):
+                findings.append("VACUOUS_SPEC: `total_if { ⊥ }` voids termination guarantee")
+            if kind == "panics_only_if" and _VACUOUS_TOP_ONLY_RE.match(_strip_antt_comments(body)):
+                findings.append("VACUOUS_SPEC: `panics_only_if { ⊤ }` allows unconditional panic")
+            if (qual == "io" or qual.startswith("io ")) and owner_name and owner_name != "main":
                 if kind in ("requires", "ensures"):
                     fn_io_req_ens[owner_name] = True
                 elif kind == "always":

@@ -15,7 +15,10 @@ from runner.workspace_intel import (
 
 ALLOWED_CALL_SITE_POLICIES = frozenset({"off", "used_functional", "all"})
 PUB_FN_RE = re.compile(r"\bpub(?:\s*\([^)]*\))?\s+(?:(?:const|async|unsafe)\s+)*fn\s+([A-Za-z_][A-Za-z0-9_]*)")
-CLAUSE_RE = re.compile(r"\b(requires|ensures|always|spec)(?:\s+(?:ok|err|io))?\s*\{")
+CLAUSE_RE = re.compile(
+    r"\b(requires|ensures|always|spec|total_if|panics_only_if|canceled|ghost)"
+    r"(?:\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\{"
+)
 _TRIVIAL_ATOM = r"(?:⊤|true|True|1\s*(?:==|≡)\s*1|0\s*(?:==|≡)\s*0)"
 VACUOUS_BODY_RE = re.compile(
     rf"^\s*\(*\s*{_TRIVIAL_ATOM}(?:\s*(?:×|&&|/\\)\s*\(*\s*{_TRIVIAL_ATOM}\s*\)*)*\s*\)*\s*$"

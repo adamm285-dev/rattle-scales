@@ -2083,5 +2083,111 @@ def test_v032_nonroot_linux_permission_error_and_cache_gc_order(
     assert cli_mod._resolve_live_antt_core_sha256(cmd_fn=_fake_fail, cwd=ws) is None
 
 
+def test_v033_named_clauses_generics_threat_model_and_gate_d(tmp_path: Path) -> None:
+    """Permanent regressions for v0.3.3: named clauses, extra Rattle keywords, generics, threat-model checks, Gate-D ANSI/types."""
+    from runner.policy import audit_call_site_proof_policy
+    from runner.revisions import compute_crate_contract_snapshot
+    from sdcs_ext.cli import scan_layer_a
+    from sdcs_ext.contract_diff import (
+        diff_contract_sources,
+        extract_function_contracts,
+        synthesize_inclusion_wrapper,
+    )
+    from sdcs_ext.gate_d import distill_antt_log
+    from sdcs_ext.mutate import _extract_fn_bodies, generate_mutants
+
+    # 1. Named `ensures status { ... }`, extra keywords (`total_if`, `panics_only_if`, `canceled`), and generics `<R: Read>`
+    src_old = (
+        "#[total]\n"
+        "pub fn count<R: Read>(r: &mut R, x: u64) -> u64\n"
+        "  requires { x > 0 }\n"
+        "  ensures status { result >= x }\n"
+        "  total_if { x < 1000 }\n"
+        "  panics_only_if { false }\n"
+        "{\n"
+        "  let canceled = false;\n"
+        "  if canceled { return 0; }\n"
+        "  x + 1\n"
+        "}\n"
+    )
+    bodies = _extract_fn_bodies(src_old)
+    assert len(bodies) == 1
+    assert bodies[0].name == "count"
+    assert bodies[0].generics_raw == "<R: Read>"
+    assert "x + 1" in src_old[bodies[0].body_open : bodies[0].body_close]
+    # Mutation scanner must mutate body (`x + 1`) and ignore `if canceled { ... }` as normal code, not a spec block
+    muts = generate_mutants(src_old)
+    assert any(m.rule == "flip_add_to_sub" and "x - 1" in m.mutated_line for m in muts)
+
+    # 2. `contract_diff`: edits to named ensures, extra clauses (`total_if`), or generic bounds are detected (never UNCHANGED)
+    fc_map = extract_function_contracts(src_old)
+    assert fc_map["count"].ensures_clauses == ("status: result >= x",)
+    assert any(c.startswith("total_if: ") for c in fc_map["count"].extra_clauses)
+    assert any(c.startswith("panics_only_if: ") for c in fc_map["count"].extra_clauses)
+    wrap = synthesize_inclusion_wrapper(fc_map["count"], fc_map["count"], src_old)
+    assert "pub fn scales_old_contract_wrapper<R: Read>(" in wrap
+    assert "ensures status { result >= x }" in wrap
+    assert "total_if { x < 1000 }" in wrap
+
+    src_edit_extra = src_old.replace("total_if { x < 1000 }", "total_if { x < 10 }")
+    assert diff_contract_sources(src_old, src_edit_extra)[0].verdict == "CONJECTURAL"
+    src_edit_named = src_old.replace("ensures status { result >= x }", "ensures status { result >= 0 }")
+    assert diff_contract_sources(src_old, src_edit_named)[0].verdict == "CONJECTURAL"
+    src_edit_gen = src_old.replace("<R: Read>", "<R: Copy>")
+    assert diff_contract_sources(src_old, src_edit_gen)[0].verdict == "CONJECTURAL"
+
+    # 3. `[policy] call_site_proof` accepts named `ensures status { ... }` on generic dep fn (no false positive!)
+    pws = tmp_path / "named_pol"
+    (pws / "dep" / "src").mkdir(parents=True)
+    (pws / "src").mkdir(parents=True)
+    (pws / "dep" / "Scales.toml").write_text('[package]\nname = "dep"\nversion = "0.1.0"\n', encoding="utf-8")
+    (pws / "dep" / "src" / "lib.rt").write_text(src_old, encoding="utf-8")
+    (pws / "Scales.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\n\n[dependencies]\ndep = { path = "dep" }\n\n[policy]\ncall_site_proof = "used_functional"\n',
+        encoding="utf-8",
+    )
+    (pws / "src" / "lib.rt").write_text("pub fn go<R: Read>(r: &mut R) -> u64 { dep::count::<R>(r, 5) }\n", encoding="utf-8")
+    assert audit_call_site_proof_policy(pws) == []
+
+    # 4. `revisions.py` contract snapshot captures named clauses and extra keywords
+    snap_a = compute_crate_contract_snapshot(pws / "dep")
+    (pws / "dep" / "src" / "lib.rt").write_text(src_edit_extra, encoding="utf-8")
+    snap_b = compute_crate_contract_snapshot(pws / "dep")
+    assert snap_a["contract_hash"] != snap_b["contract_hash"]
+
+    # 5. Layer-A threat-model checks + benign negative control (no false positive on `if canceled { ... }`)
+    assert scan_layer_a(src_old, filename="lib.rt") == []
+    bad_rt = (
+        "#![forbid(unsafe_code)]\n"
+        "pub fn h() -> u64 total_if { ⊥ } panics_only_if { ⊤ } {\n"
+        "  let m = HashMap::new();\n"
+        "  0\n"
+        "}\n"
+    )
+    f_bad = scan_layer_a(bad_rt, filename="lib.rs")
+    assert any("FORBID_UNSAFE_STRIPPED" in x for x in f_bad)
+    assert any("HASHMAP_FIXED_SEED" in x for x in f_bad)
+    assert any("total_if { ⊥ }" in x for x in f_bad)
+    assert any("panics_only_if { ⊤ }" in x for x in f_bad)
+
+    # 6. Gate-D ANSI escape stripping, `known.args.*` counterexample capture, and `.antt` expected/found type mismatches
+    ansi_log = (
+        "\x1b[31merror: type mismatch in Lib.antt\x1b[0m\n"
+        "  \x1b[1mexpected:\x1b[0m ℕ\n"
+        "  \x1b[1mfound:\x1b[0m Bool\n"
+        "  -- known.args.x = 42, known.args.y = 0\n"
+    )
+    arch = tmp_path / "gate_d_v033.log"
+    rep = distill_antt_log(ansi_log, arch, exit_code=1)
+    assert rep.status == "FAIL"
+    assert any("type mismatch in Lib.antt" in e for e in rep.errors)
+    assert "expected `ℕ`, found `Bool`" in rep.type_mismatches
+    assert "known.args.x = 42" in rep.counterexamples
+    assert "known.args.y = 0" in rep.counterexamples
+    assert "\x1b[31m" in arch.read_text(encoding="utf-8")
+    assert "type_mismatch:" in rep.to_agent_summary()
+
+
+
 
 

@@ -10,12 +10,16 @@ from pathlib import Path
 from runner.os_layer import _is_symlink_or_junction
 from runner.workspace_intel import find_lemma_hints_for_log
 
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 GOAL_RE = re.compile(r"^\s*goal\s+([^\s:]+)\s*:?(.*)$")
 ERROR_RE = re.compile(
     r"^((?:[^\n:]+:\d+(?::\d+)?:\s*)?error(?:\[[^\]]+\])?\s*:.*|.*\b(?:Killed|Segmentation fault|Aborted|Bus error|FATAL|panicked at|has overflowed its stack|Out of memory|OOM|memory allocation of \d+ bytes failed|terminate called|std::bad_alloc|SIGSEGV|SIGABRT|SIGKILL)\b.*)$",
     re.IGNORECASE,
 )
 COUNTEREX_RE = re.compile(r"(?:counterexample|falsified|breaks? with)\s*:?\s*(.+)$", re.IGNORECASE)
+KNOWN_ARGS_RE = re.compile(r"(known\.args\.[A-Za-z0-9_.]+\s*(?:=|≡|==|:)\s*[^\n,;]+)")
+EXPECTED_TYPE_RE = re.compile(r"^\s*expected(?:\s+type)?\s*:\s*(.+)$", re.IGNORECASE)
+FOUND_TYPE_RE = re.compile(r"^\s*(?:found|got|actual)(?:\s+type)?\s*:\s*(.+)$", re.IGNORECASE)
 MISSING_RE = re.compile(r"(?:missing|does not follow|unsolved)\s*:?\s*(.+)$", re.IGNORECASE)
 LOOP_FIELD_RE = re.compile(r"\b(?:loop-[A-Za-z0-9_-]+|[A-Za-z][A-Za-z0-9_]*-end|(?:now|old)\.[A-Za-z_][A-Za-z0-9_?'\-]*)\b")
 
@@ -89,6 +93,7 @@ class DistilledReport:
     decoded_goals: list[str] = field(default_factory=list)
     missing_facts: list[str] = field(default_factory=list)
     counterexamples: list[str] = field(default_factory=list)
+    type_mismatches: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     loop_fields: list[str] = field(default_factory=list)
     tactic_hints: list[str] = field(default_factory=list)
@@ -111,6 +116,8 @@ class DistilledReport:
             lines.append(f"  missing: {m}")
         for c in self.counterexamples[:5]:
             lines.append(f"  counterexample: {c}")
+        for tm in self.type_mismatches[:5]:
+            lines.append(f"  type_mismatch: {tm}")
         if self.loop_fields:
             lines.append(f"  loop_fields: {', '.join(self.loop_fields[:8])}")
         for th in self.tactic_hints[:3]:
@@ -159,15 +166,20 @@ def distill_antt_log(
     decoded_goals: list[str] = []
     missing: list[str] = []
     counterexamples: list[str] = []
+    seen_ce: set[str] = set()
+    type_mismatches: list[str] = []
+    pending_expected: str | None = None
+
+    clean_log = ANSI_ESCAPE_RE.sub("", raw_log)
 
     if exit_code is not None and exit_code != 0:
         errors.append(f"prover exited with non-zero status {exit_code}")
-    if not raw_log.strip():
+    if not clean_log.strip():
         errors.append("empty prover log (refusing fail-open PASS)")
-    if HOLES_PRESENT_RE.search(raw_log):
+    if HOLES_PRESENT_RE.search(clean_log):
         errors.append("prover summary reports unresolved proof holes (refusing fail-open PASS)")
 
-    for line in raw_log.split("\n"):
+    for line in clean_log.split("\n"):
         clean_line = EPHEMERAL_TMP_RE.sub("<work>", line.rstrip("\r"))
         if m := ERROR_RE.match(clean_line.strip()):
             errors.append(m.group(1).strip())
@@ -178,13 +190,30 @@ def distill_antt_log(
             if meaning:
                 decoded_goals.append(f"{m.group(1).rstrip(',:')}: {meaning}")
         if m := COUNTEREX_RE.search(clean_line):
-            counterexamples.append(m.group(1).strip())
+            item = m.group(1).strip()
+            if item and item not in seen_ce:
+                seen_ce.add(item)
+                counterexamples.append(item)
+        for km in KNOWN_ARGS_RE.finditer(clean_line):
+            item = km.group(1).strip()
+            if item and item not in seen_ce:
+                seen_ce.add(item)
+                counterexamples.append(item)
+        if m := EXPECTED_TYPE_RE.match(clean_line):
+            pending_expected = m.group(1).strip()
+        elif pending_expected is not None and (m := FOUND_TYPE_RE.match(clean_line)):
+            type_mismatches.append(f"expected `{pending_expected}`, found `{m.group(1).strip()}`")
+            pending_expected = None
         if m := MISSING_RE.search(clean_line):
             missing.append(m.group(1).strip())
 
-    status = "PASS" if (raw_log.strip() and not errors and not goals and not counterexamples and not missing) else "FAIL"
-    loop_fields = _extract_loop_record_fields(raw_log) if status == "FAIL" else []
-    tactic_hints = _derive_tactic_hints(raw_log) if status == "FAIL" else []
+    status = (
+        "PASS"
+        if (clean_log.strip() and not errors and not goals and not counterexamples and not missing and not type_mismatches)
+        else "FAIL"
+    )
+    loop_fields = _extract_loop_record_fields(clean_log) if status == "FAIL" else []
+    tactic_hints = _derive_tactic_hints(clean_log) if status == "FAIL" else []
     hints = (
         find_lemma_hints_for_log(workspace_dir, goals, missing, errors, limit=5)
         if (status == "FAIL" and workspace_dir is not None)
@@ -197,6 +226,7 @@ def distill_antt_log(
         decoded_goals=decoded_goals,
         missing_facts=missing,
         counterexamples=counterexamples,
+        type_mismatches=type_mismatches[:8],
         errors=errors[:10],
         loop_fields=loop_fields,
         tactic_hints=tactic_hints,

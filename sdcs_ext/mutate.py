@@ -37,8 +37,10 @@ MUTATION_RULES: list[tuple[str, re.Pattern[str], str]] = [
 ]
 
 SPEC_CLAUSE_HEAD_RE = re.compile(
-    r"\b(?:requires|ensures|always|spec|ghost)(?:\s+(?:ok|err|io))?\s*\{"
+    r"\b(requires|ensures|always|spec|ghost|total_if|panics_only_if|canceled)"
+    r"(?:\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\{"
 )
+_NON_CLAUSE_PREFIX_RE = re.compile(r"(?:\b(?:if|while|match|return|let)\s*|(?:&&|\|\||!|=|\(|,|:)\s*)$")
 FN_DEF_RE = re.compile(
     r"(?P<pub>\bpub(?:\s*\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*\bfn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
 )
@@ -65,6 +67,7 @@ class FunctionBodySpan:
     visibility: str = ""
     params_raw: str = ""
     receiver: str = ""
+    generics_raw: str = ""
 
 
 @dataclass
@@ -121,6 +124,11 @@ def _mask_comments_strings_and_spec_blocks(source: str) -> list[str]:
         m = SPEC_CLAUSE_HEAD_RE.search(cleaned, pos)
         if not m:
             break
+        if m.group(1) in ("canceled", "ghost", "total_if", "panics_only_if") and _NON_CLAUSE_PREFIX_RE.search(
+            cleaned[max(0, m.start() - 24) : m.start()]
+        ):
+            pos = m.end()
+            continue
         brace_open = m.end() - 1
         depth = 1
         k = brace_open + 1
@@ -200,7 +208,9 @@ def _extract_fn_bodies(norm_source: str) -> list[FunctionBodySpan]:
         vis = re.sub(r"\s+", "", raw_pub) if raw_pub else ""
         is_pub = vis == "pub"
         pos = _skip_ws(m.end())
+        generics_raw = ""
         if pos < n and cleaned[pos] == "<":
+            g_start = pos
             gdepth = 1
             pos += 1
             while pos < n and gdepth > 0:
@@ -212,6 +222,7 @@ def _extract_fn_bodies(norm_source: str) -> list[FunctionBodySpan]:
                 elif cleaned[pos] == ">":
                     gdepth -= 1
                 pos += 1
+            generics_raw = norm_source[g_start:pos]
             pos = _skip_ws(pos)
         if pos >= n or cleaned[pos] != "(":
             continue
@@ -234,7 +245,7 @@ def _extract_fn_bodies(norm_source: str) -> list[FunctionBodySpan]:
                     if ch in ("{", ";"):
                         break
                     prev_ok = pos == 0 or not (cleaned[pos - 1].isalnum() or cleaned[pos - 1] == "_")
-                    if prev_ok and re.match(r"(?:requires|ensures|always|spec|where)\b", cleaned[pos:]):
+                    if prev_ok and re.match(r"(?:requires|ensures|always|spec|total_if|panics_only_if|canceled|ghost|where)\b", cleaned[pos:]):
                         break
                 pos += 1
             ret_type = re.sub(r"\s+", " ", norm_source[ret_start:pos].strip()) or "()"
@@ -275,6 +286,7 @@ def _extract_fn_bodies(norm_source: str) -> list[FunctionBodySpan]:
                 visibility=vis,
                 params_raw=params_text.strip(),
                 receiver=recv,
+                generics_raw=generics_raw,
             )
         )
     return spans

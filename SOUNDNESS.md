@@ -51,6 +51,7 @@ We explicitly separate crates with **full functional equivalence specs** from cr
 
 - Inherits Rattle's [THREAT_MODEL.md](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md): assumes an `x86-64-v3` CPU without hardware bugs, Linux kernel behavior matching Rattle's syscall model, and soundness of Rattle's frontend lowering into MIR.
 - Does not claim constant-time execution or protection against physical/kernel-level memory tampering.
+- **Additional runtime and dialect hazards** (documented with credit to [macintog/rattle-ml-audit](https://github.com/macintog/rattle-ml-audit) under CC-BY-4.0 and [ducks/rewrite-in-rattle](https://github.com/ducks/rewrite-in-rattle)): linking C/ML libraries (PyTorch, MKL, OpenBLAS) that toggle `MXCSR` `FTZ`/`DAZ` silently voids Rattle's floating-point proofs (`Formats.antt` assumes `FTZ=false`/`DAZ=false`); `.dev` builds skip `#[unconfined]` caller checks; Rattle's stdlib `HashMap::new()` / `HashSet::new()` uses a fixed public hash seed (HashDoS on untrusted keys); and Rattle's `.rs` dialect silently ignores `#[forbid(unsafe_code)]`. `scales audit` flags `HashMap::new()`, `HashSet::new()`, `#[forbid(unsafe_code)]`, and vacuous `total_if { ⊥ }` / `panics_only_if { ⊤ }` clauses statically, and all Scales contract parsers handle named clauses (`ensures <label> { ... }`), `total_if`, `panics_only_if`, `canceled`, `ghost`, and generic function signatures.
 
 ## Gap C: Can the Proof, Cache, or Supply Chain Be Wrong?
 

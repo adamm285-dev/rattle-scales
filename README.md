@@ -8,35 +8,61 @@
  0-axiom builds & spec audits for Rattle
 ```
 
-# Scales (`scales`)
+# Scales (`rattle-scales`)
+
+[![PyPI](https://img.shields.io/pypi/v/rattle-scales?color=22c55e&label=PyPI)](https://pypi.org/project/rattle-scales/)
+[![Release](https://img.shields.io/github/v/release/adamm285-dev/rattle-scales?label=GitHub%20Release)](https://github.com/adamm285-dev/rattle-scales/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/adamm285-dev/rattle-scales/blob/main/LICENSE)
 
 Scales takes a multi-crate [Rattle](https://github.com/anthropics/rattle) workspace (`Scales.toml`, `Scales.lock`, `.rt` / `.rs` sources, and AnTT proofs), computes a formally proved build and cache-purge plan without Bazel, executes it across Linux, WSL2, or Docker, and emits machine-checked attestations and spec-audit reports.
 
 > **Honest Scope:** Rattle proves `code == spec`. Scales proves the build plan, topological library order, stale-cache purge invariant, and zero-axiom trust closure. No prover can establish `spec == human intent`, so `scales audit` and `scales diff --prove` test specs directly with semantic mutations, whole-body degenerate cheats, contract-inclusion proofs, and cold adversarial review packets.
 
+```bash
+pip install rattle-scales        # installs both `scales` and `rattle-scales` (zero third-party deps)
+uvx rattle-scales verify-gates   # or run zero-install directly from PyPI
+```
+
 [![Watch the Scales Deep Dive (8:18)](https://raw.githubusercontent.com/adamm285-dev/rattle-scales/main/docs/assets/scales_deep_dive_thumb.jpg)](https://github.com/adamm285-dev/rattle-scales/releases/download/v0.3.0/scales_deep_dive_16x9.mp4)
 
 *8-minute walkthrough ([download MP4 from v0.3.0 Release](https://github.com/adamm285-dev/rattle-scales/releases/download/v0.3.0/scales_deep_dive_16x9.mp4)): why `0 axioms` still allowed a 1.5M vault drain, how Scales enforces cache and axiom boundaries, and where formal proofs stop.*
 
+## Why This Exists
+
+Anthropic released [Rattle](https://github.com/anthropics/rattle) on December 17, 2026 as an Apache-2.0 research preview: a dependently typed Rust-like systems language with a Cartesian cubical proof assistant (`AnTT`) that verifies code down to x86-64 Linux machine code. Out of the box, Rattle ships inside a Bazel monorepo with no package manager, no lockfile continuity, and no automated protection against three real failure modes documented in `THREAT_MODEL.md`:
+
+1. Library build order changes custom axiom semantics, so multi-crate builds need a deterministic topological order.
+2. Leftover AnTT `.cache` directories can admit false proofs after edits or file moves unless purged before every proved step.
+3. Passing `rattle verdict` with `0` axioms proves the implementation matches its written contract, not that the contract captures domain or economic rules.
+
 ## Quick Start
 
-Install the zero-dependency Python host runner (requires Python 3.11+ and a local Rattle toolchain via `~/.rattle`, `RATTLE_HOME`, or WSL2/Docker):
+Requires Python 3.11+ and a local Rattle toolchain (`~/.rattle`, `RATTLE_HOME`, native Linux, WSL2, or Docker):
 
 ```bash
-# Install from PyPI (exposes both `scales` and `rattle-scales` commands)
 pip install rattle-scales
-# Or run zero-install with uvx:
-uvx rattle-scales env-check
-# Or install directly from the GitHub Release wheel (air-gapped / pinned):
-# pip install https://github.com/adamm285-dev/rattle-scales/releases/download/v0.3.2/rattle_scales-0.3.2-py3-none-any.whl
-
 scales env-check                   # verify Rattle, antt-core, CRLF hygiene, and lockfile pins
 scales new my_crate                # scaffold a zero-Bazel crate (add --rs for dual Cargo/Rattle)
 scales prove --strict-core --locked --jobs 4
 scales attest --run-kernel --strict --output build/attestation.json
 ```
 
-On Linux x86-64 (or WSL2), prebuilt `scales-native` (zero-Python runner) and `scales_core` (standalone planner) ELF binaries plus `SHA256SUMS.txt` are also attached to [GitHub Releases](https://github.com/adamm285-dev/rattle-scales/releases).
+Zero-install via `uvx` (no virtualenv or manual install):
+
+```bash
+uvx rattle-scales env-check
+uvx rattle-scales verify-gates
+```
+
+Zero-Python prebuilt Linux x86-64 binaries (`scales-native-linux-x86_64`, `scales-core-linux-x86_64`, and `SHA256SUMS.txt`) are attached to [GitHub Releases](https://github.com/adamm285-dev/rattle-scales/releases/latest):
+
+```bash
+# Download and verify standalone Linux x86-64 binaries from the latest release
+curl -fsSLO https://github.com/adamm285-dev/rattle-scales/releases/latest/download/scales-native-linux-x86_64
+curl -fsSLO https://github.com/adamm285-dev/rattle-scales/releases/latest/download/SHA256SUMS.txt
+sha256sum --ignore-missing -c SHA256SUMS.txt && chmod +x scales-native-linux-x86_64
+./scales-native-linux-x86_64 plan .
+```
 
 Representative output on a clean workspace:
 
@@ -49,14 +75,6 @@ Representative output on a clean workspace:
 [scales attest] verdict=VERIFIED schema=scales-attestation/v1
   - all static, policy, lockfile, ELF64, TOCTOU, and dual-kernel checks passed with 0 axioms and pure crates
 ```
-
-## Why This Exists
-
-Anthropic released [Rattle](https://github.com/anthropics/rattle) on December 17, 2026 as an Apache-2.0 research preview: a dependently typed Rust-like systems language with a Cartesian cubical proof assistant (`AnTT`) that verifies code down to x86-64 Linux machine code. Out of the box, Rattle ships inside a Bazel monorepo with no package manager, no lockfile continuity, and no automated protection against three real failure modes documented in `THREAT_MODEL.md`:
-
-1. Library build order changes custom axiom semantics, so multi-crate builds need a deterministic topological order.
-2. Leftover AnTT `.cache` directories can admit false proofs after edits or file moves unless purged before every proved step.
-3. Passing `rattle verdict` with `0` axioms proves the implementation matches its written contract, not that the contract captures domain or economic rules.
 
 ## Where Formal Proofs Stop
 
@@ -132,7 +150,7 @@ Under `used_functional`, every dependency function or method actually called by 
 Run the full offline test and lint suite from a local checkout:
 
 ```bash
-pytest
+python -m pytest
 ruff check runner sdcs_ext tests
 python -m runner.cli verify-gates
 ```

@@ -28,7 +28,10 @@ from runner.workspace_intel import (
 from sdcs_ext.mutate import _extract_fn_bodies
 
 MAX_DIFF_FILE_BYTES = 2 * 1024 * 1024
-CLAUSE_BLOCK_RE = re.compile(r"\b(requires|ensures|always|spec)(?:\s+(ok|err|io))?\s*\{")
+CLAUSE_BLOCK_RE = re.compile(
+    r"\b(requires|ensures|always|spec|total_if|panics_only_if|canceled|ghost)"
+    r"(?:\s+([A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?))?\s*\{"
+)
 OUTER_ATTR_RE = re.compile(r"#\s*\[([^\]]+)\]")
 INNER_ATTR_RE = re.compile(r"#!\s*\[([^\]]+)\]")
 IMPL_HEAD_RE = re.compile(r"\bimpl\b(?:\s*<[^>]*>)?\s+([^{;]+)\{")
@@ -72,6 +75,8 @@ class FunctionContract:
     is_never_panics: bool = False
     mod_path: tuple[str, ...] = ()
     is_nested_scope: bool = False
+    extra_clauses: tuple[str, ...] = ()
+    generics_raw: str = ""
 
 
 @dataclass
@@ -239,6 +244,7 @@ def extract_function_contracts(source: str) -> dict[str, FunctionContract]:
         enss: list[str] = []
         always_list: list[str] = []
         spec_list: list[str] = []
+        extra_list: list[str] = []
         pos = 0
         seg_n = len(header_segment_clean)
         while pos < seg_n:
@@ -246,7 +252,7 @@ def extract_function_contracts(source: str) -> dict[str, FunctionContract]:
             if not cm:
                 break
             kind = cm.group(1)
-            qual = cm.group(2) or ""
+            qual = re.sub(r"\s+", " ", (cm.group(2) or "").strip())
             b_open = cm.end() - 1
             depth = 1
             k = b_open + 1
@@ -267,6 +273,8 @@ def extract_function_contracts(source: str) -> dict[str, FunctionContract]:
                 always_list.append(labeled)
             elif kind == "spec":
                 spec_list.append(labeled)
+            else:
+                extra_list.append(f"{kind} {qual}: {norm_body}" if qual else f"{kind}: {norm_body}")
             pos = k
 
         impl_owner = _enclosing_impl(fb.header_start)
@@ -304,6 +312,8 @@ def extract_function_contracts(source: str) -> dict[str, FunctionContract]:
             is_never_panics=is_never_panics,
             mod_path=mod_path,
             is_nested_scope=is_nested_scope,
+            extra_clauses=tuple(extra_list),
+            generics_raw=re.sub(r"\s+", " ", fb.generics_raw.strip()),
         )
     return contracts
 
@@ -342,9 +352,9 @@ def synthesize_inclusion_wrapper(old_fn: FunctionContract, new_fn: FunctionContr
 
     def _emit_clauses(kind: str, items: tuple[str, ...]) -> None:
         for item in items:
-            if item.startswith(("ok: ", "err: ", "io: ")):
-                q, body = item.split(": ", 1)
-                clause_lines.append(f"    {kind} {q} {{ {body} }}")
+            m_q = re.match(r"^([A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?): (.+)$", item)
+            if m_q:
+                clause_lines.append(f"    {kind} {m_q.group(1)} {{ {m_q.group(2)} }}")
             else:
                 clause_lines.append(f"    {kind} {{ {item} }}")
 
@@ -352,7 +362,12 @@ def synthesize_inclusion_wrapper(old_fn: FunctionContract, new_fn: FunctionContr
     _emit_clauses("ensures", old_fn.ensures_clauses)
     _emit_clauses("always", old_fn.always_clauses)
     _emit_clauses("spec", old_fn.spec_clauses)
+    for extra in old_fn.extra_clauses:
+        if ": " in extra:
+            head, body = extra.split(": ", 1)
+            clause_lines.append(f"    {head} {{ {body} }}")
 
+    gen_decl = old_fn.generics_raw
     clauses_block = ("\n" + "\n".join(clause_lines)) if clause_lines else ""
     if new_fn.impl_owner and old_fn.receiver:
         ind_attrs = "".join(f"    {al}\n" for al in attr_lines)
@@ -360,7 +375,7 @@ def synthesize_inclusion_wrapper(old_fn: FunctionContract, new_fn: FunctionContr
         wrapper = (
             f"\nimpl {new_fn.impl_owner} {{\n"
             f"{ind_attrs}"
-            f"    pub fn scales_old_contract_wrapper({old_fn.params_raw}){ret_part}{ind_clauses}\n"
+            f"    pub fn scales_old_contract_wrapper{gen_decl}({old_fn.params_raw}){ret_part}{ind_clauses}\n"
             f"    {{\n"
             f"        self.{new_fn.call_name}({arg_names})\n"
             f"    }}\n"
@@ -371,7 +386,7 @@ def synthesize_inclusion_wrapper(old_fn: FunctionContract, new_fn: FunctionContr
         call_target = f"{new_fn.impl_owner}::{new_fn.call_name}" if new_fn.impl_owner else new_fn.call_name
         wrapper = (
             f"\n{attr_block}"
-            f"pub fn scales_old_contract_wrapper({old_fn.params_raw}){ret_part}{clauses_block}\n"
+            f"pub fn scales_old_contract_wrapper{gen_decl}({old_fn.params_raw}){ret_part}{clauses_block}\n"
             f"{{\n"
             f"    {call_target}({arg_names})\n"
             f"}}\n"
@@ -555,7 +570,9 @@ def detect_transitive_spec_drift(
 
     drifts_by_fn: dict[str, list[TransitiveSpecDrift]] = {}
     for fn_name, fc in sorted(contracts.items()):
-        clause_blob = " ".join(fc.requires_clauses + fc.ensures_clauses + fc.always_clauses + fc.spec_clauses)
+        clause_blob = " ".join(
+            fc.requires_clauses + fc.ensures_clauses + fc.always_clauses + fc.spec_clauses + fc.extra_clauses
+        )
         seed_tokens = [
             tok for tok in sorted(set(ANTT_SYM_TOKEN_RE.findall(clause_blob))) if tok in graph or tok in changed_syms
         ]
@@ -710,6 +727,8 @@ def diff_contract_sources(
             and of.ensures_clauses == nf.ensures_clauses
             and of.always_clauses == nf.always_clauses
             and of.spec_clauses == nf.spec_clauses
+            and of.extra_clauses == nf.extra_clauses
+            and of.generics_raw == nf.generics_raw
             and of.params == nf.params
             and of.receiver == nf.receiver
             and of.return_type == nf.return_type

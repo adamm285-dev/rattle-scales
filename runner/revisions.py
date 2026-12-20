@@ -35,7 +35,10 @@ GENESIS_PREV_SHA = "0" * 64
 FN_HEADER_RE = re.compile(
     r"(?P<pub>\bpub(?:\s*\([^)]*\))?\s+)?(?:(?:const|async|unsafe)\s+)*\bfn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)"
 )
-CLAUSE_HEAD_RE = re.compile(r"\b(requires|ensures|always|spec)(?:\s+(ok|err|io))?\s*\{")
+CLAUSE_HEAD_RE = re.compile(
+    r"\b(requires|ensures|always|spec|total_if|panics_only_if|canceled|ghost)"
+    r"(?:\s+([A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?))?\s*\{"
+)
 INNER_ATTR_RE = re.compile(r"#!\s*\[([^\]]+)\]")
 OUTER_ATTR_RE = re.compile(r"#\s*\[([^\]]+)\]")
 
@@ -140,7 +143,7 @@ def _extract_rt_clauses_from_text(text: str) -> list[str]:
                     if ch in ("{", ";"):
                         break
                     prev_ok = pos == 0 or not (cleaned[pos - 1].isalnum() or cleaned[pos - 1] == "_")
-                    if prev_ok and re.match(r"(?:requires|ensures|always|spec|where)\b", cleaned[pos:]):
+                    if prev_ok and re.match(r"(?:requires|ensures|always|spec|total_if|panics_only_if|canceled|ghost|where)\b", cleaned[pos:]):
                         break
                 pos += 1
             ret_norm = re.sub(r"\s+", " ", _strip_rt_comments_preserve_strings(norm[ret_start:pos]).strip()) or "()"
@@ -175,7 +178,7 @@ def _extract_rt_clauses_from_text(text: str) -> list[str]:
             cm = CLAUSE_HEAD_RE.match(cleaned, pos)
             if cm:
                 kind = cm.group(1)
-                qual = cm.group(2) or ""
+                qual = re.sub(r"\s+", " ", (cm.group(2) or "").strip())
                 b_open = cm.end() - 1
                 k = _skip_balanced(cleaned, b_open, "{", "}")
                 raw_body = _strip_rt_comments_preserve_strings(norm[b_open + 1 : k - 1])
