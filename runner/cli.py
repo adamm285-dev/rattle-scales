@@ -26,6 +26,8 @@ from runner.os_layer import (
     DEFAULT_WSL_DISTRO,
     SAFE_CRATE_RE,
     _is_symlink_or_junction,
+    _safe_is_dir,
+    _safe_is_file,
     cache_gc,
     detect_backend,
     ensure_cache_dir,
@@ -807,8 +809,11 @@ def _resolve_live_toolchain_sha256(
         local_p = Path(rattle_bin)
         if _is_symlink_or_junction(local_p):
             return None
-        if local_p.is_file():
-            return compute_file_sha256(local_p)
+        if _safe_is_file(local_p):
+            try:
+                return compute_file_sha256(local_p)
+            except OSError:
+                return None
     proc = cmd_fn(["sha256sum", rattle_bin], cwd=cwd, capture=True)
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip().split()[0].lower()
@@ -869,10 +874,13 @@ def _resolve_live_logic_sha256(
         lp = Path(logic_path)
         if _is_symlink_or_junction(lp):
             return None
-        if lp.is_file():
-            return compute_file_sha256(lp)
-        if lp.is_dir():
-            return hash_tree(lp)
+        try:
+            if _safe_is_file(lp):
+                return compute_file_sha256(lp)
+            if _safe_is_dir(lp):
+                return hash_tree(lp)
+        except OSError:
+            return None
     proc = cmd_fn(["sha256sum", logic_path], cwd=cwd, capture=True)
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip().split()[0].lower()
@@ -893,8 +901,11 @@ def _resolve_live_antt_core_sha256(
         local_p = Path(antt_bin)
         if _is_symlink_or_junction(local_p):
             return None
-        if local_p.is_file():
-            return compute_file_sha256(local_p)
+        if _safe_is_file(local_p):
+            try:
+                return compute_file_sha256(local_p)
+            except OSError:
+                return None
     proc = cmd_fn(["sha256sum", antt_bin], cwd=cwd, capture=True)
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip().split()[0].lower()

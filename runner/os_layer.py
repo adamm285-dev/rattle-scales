@@ -178,7 +178,7 @@ def resolve_system_binary(
             continue
         for cand_name in candidates:
             cand = dir_p / cand_name
-            if not cand.is_file():
+            if not _safe_is_file(cand):
                 continue
             try:
                 target_parent = os.path.normcase(str(cand.resolve().parent))
@@ -191,10 +191,29 @@ def resolve_system_binary(
     raise FileNotFoundError(f"{APP_NAME}: system binary {name!r} not found in safe PATH (excluding CWD)")
 
 
+def _safe_is_file(path: Path) -> bool:
+    """Return True iff path is an existing file, treating PermissionError/OSError (e.g. unreadable /root) as False."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    """Return True iff path is an existing directory, treating PermissionError/OSError as False."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _is_symlink_or_junction(path: Path) -> bool:
     """Detect POSIX symlinks AND Windows NTFS junctions / reparse points."""
-    if path.is_symlink():
-        return True
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        pass
     is_junc = getattr(os.path, "isjunction", None)
     if callable(is_junc):
         try:
@@ -259,12 +278,18 @@ def ensure_cache_dir(cache_dir: Path | None = None) -> Path:
 
 def cache_gc(cache_dir: Path | None = None) -> int:
     target = Path(cache_dir) if cache_dir is not None else get_cache_dir()
-    _validate_private_dir_security(target, allow_missing=True)
+    # Reject symlinks/junctions BEFORE resolving so a symlink to `/` or `/tmp` is caught as a symlink.
+    if _is_symlink_or_junction(target):
+        raise ValueError(f"{APP_NAME}: refusing symlink or junction cache directory: {target}")
+    parent = target.parent
+    if parent != target and parent.name.lower() in (".scales", APP_NAME) and _is_symlink_or_junction(parent):
+        raise ValueError(f"{APP_NAME}: refusing symlink or junction parent cache directory: {parent}")
     resolved = target.resolve()
     if len(resolved.parts) <= 2:
         raise ValueError(f"{APP_NAME}: refusing cache_gc on shallow/root path: {target}")
     if resolved == Path.home().resolve():
         raise ValueError(f"{APP_NAME}: refusing cache_gc on home directory: {target}")
+    _validate_private_dir_security(target, allow_missing=True)
     if not target.exists():
         return 0
     _validate_private_dir_security(target, allow_missing=False)

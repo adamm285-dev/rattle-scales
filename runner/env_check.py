@@ -11,6 +11,7 @@ from runner.os_layer import (
     APP_NAME,
     WINDOWS_RESERVED_DEVICE_NAMES,
     _is_symlink_or_junction,
+    _safe_is_file,
     resolve_system_binary,
     walk_workspace_files,
 )
@@ -226,8 +227,14 @@ def _check_toolchain(
     layout = resolve_toolchain_layout(env=env, home_dir=home_dir)
     rattle_p = Path(layout.rattle_bin)
     antt_p = Path(layout.antt_core_bin)
-    rattle_sha = compute_file_sha256(rattle_p) if (rattle_p.is_file() and not _is_symlink_or_junction(rattle_p)) else None
-    antt_sha = compute_file_sha256(antt_p) if (antt_p.is_file() and not _is_symlink_or_junction(antt_p)) else None
+    try:
+        rattle_sha = compute_file_sha256(rattle_p) if (_safe_is_file(rattle_p) and not _is_symlink_or_junction(rattle_p)) else None
+    except OSError:
+        rattle_sha = None
+    try:
+        antt_sha = compute_file_sha256(antt_p) if (_safe_is_file(antt_p) and not _is_symlink_or_junction(antt_p)) else None
+    except OSError:
+        antt_sha = None
 
     lock_path = workspace_dir / "Scales.lock"
     pinned_rattle: str | None = None

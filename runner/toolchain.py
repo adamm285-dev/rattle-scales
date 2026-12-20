@@ -8,7 +8,12 @@ import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from runner.os_layer import APP_NAME, _is_symlink_or_junction, resolve_system_binary
+from runner.os_layer import (
+    APP_NAME,
+    _is_symlink_or_junction,
+    _safe_is_dir,
+    resolve_system_binary,
+)
 
 DEFAULT_SOURCE_RATTLE_BIN = "/root/src/rattle/rattle/build/rattle"
 DEFAULT_SOURCE_STAGE1_BIN = "/root/src/rattle/rattle/build/stage1/bootstrap"
@@ -76,13 +81,13 @@ def _version_sort_key(name: str) -> list[tuple[int, int | str]]:
 
 def _probe_root_binary(root: Path, names: tuple[str, ...]) -> Path | None:
     """Search `<root>/current/bin`, `<root>/bin`, `<root>/rattle/build`, `<root>`, and newest `<root>/toolchains/*/bin` safely."""
-    if not root.is_dir():
+    if not _safe_is_dir(root):
         return None
     search_dirs: list[Path] = [root / "current" / "bin", root / "bin", root / "rattle" / "build", root]
     tc_dir = root / "toolchains"
-    if tc_dir.is_dir() and not _is_symlink_or_junction(tc_dir):
+    if _safe_is_dir(tc_dir) and not _is_symlink_or_junction(tc_dir):
         try:
-            subdirs = sorted((p for p in tc_dir.iterdir() if p.is_dir()), key=lambda p: _version_sort_key(p.name), reverse=True)
+            subdirs = sorted((p for p in tc_dir.iterdir() if _safe_is_dir(p)), key=lambda p: _version_sort_key(p.name), reverse=True)
             for sd in subdirs:
                 search_dirs.append(sd / "bin")
                 search_dirs.append(sd)
@@ -97,13 +102,13 @@ def _probe_root_binary(root: Path, names: tuple[str, ...]) -> Path | None:
 
 
 def _probe_root_dir(root: Path, names: tuple[str, ...]) -> Path | None:
-    if not root.is_dir():
+    if not _safe_is_dir(root):
         return None
     search_bases: list[Path] = [root / "current", root]
     tc_dir = root / "toolchains"
-    if tc_dir.is_dir() and not _is_symlink_or_junction(tc_dir):
+    if _safe_is_dir(tc_dir) and not _is_symlink_or_junction(tc_dir):
         try:
-            subdirs = sorted((p for p in tc_dir.iterdir() if p.is_dir()), key=lambda p: _version_sort_key(p.name), reverse=True)
+            subdirs = sorted((p for p in tc_dir.iterdir() if _safe_is_dir(p)), key=lambda p: _version_sort_key(p.name), reverse=True)
             search_bases.extend(subdirs)
         except OSError:
             pass

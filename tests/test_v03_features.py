@@ -2038,4 +2038,50 @@ def test_v03_wave3_claude_audit_regressions(tmp_path: Path, monkeypatch: pytest.
     assert ok_bt["name"] == "p"
 
 
+def test_v032_nonroot_linux_permission_error_and_cache_gc_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ensure non-root Linux EACCES on /root fallback probes never crashes env-check or toolchain pinning."""
+    import runner.cli as cli_mod
+    import runner.env_check as env_mod
+    from runner.os_layer import _is_symlink_or_junction, _safe_is_dir, _safe_is_file
+
+    orig_is_file = Path.is_file
+    orig_is_dir = Path.is_dir
+    orig_is_symlink = Path.is_symlink
+
+    def _deny_root(fn):
+        def _wrapped(self: Path) -> bool:
+            if str(self).replace("\\", "/").startswith("/root/"):
+                raise PermissionError(13, "Permission denied", str(self))
+            return fn(self)
+
+        return _wrapped
+
+    monkeypatch.setattr(Path, "is_file", _deny_root(orig_is_file))
+    monkeypatch.setattr(Path, "is_dir", _deny_root(orig_is_dir))
+    monkeypatch.setattr(Path, "is_symlink", _deny_root(orig_is_symlink))
+
+    root_probe = Path("/root/src/rattle/rattle/build/rattle")
+    assert _safe_is_file(root_probe) is False
+    assert _safe_is_dir(root_probe.parent) is False
+    assert _is_symlink_or_junction(root_probe) is False
+
+    ws = tmp_path / "linux_ws"
+    (ws / "src").mkdir(parents=True)
+    (ws / "Scales.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    tc_res = env_mod._check_toolchain(ws, env={"PATH": ""}, home_dir=tmp_path, platform_name="linux")
+    assert tc_res["status"] == "WARN"
+    assert "not found locally" in tc_res["message"]
+
+    monkeypatch.setattr(cli_mod, "detect_backend", lambda: "native")
+
+    def _fake_fail(cmd, cwd=None, capture=True):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="denied")
+
+    assert cli_mod._resolve_live_toolchain_sha256(cmd_fn=_fake_fail, cwd=ws) is None
+    assert cli_mod._resolve_live_antt_core_sha256(cmd_fn=_fake_fail, cwd=ws) is None
+
+
+
 

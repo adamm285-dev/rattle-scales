@@ -28,7 +28,7 @@ pip install rattle-scales
 # Or run zero-install with uvx:
 uvx rattle-scales env-check
 # Or install directly from the GitHub Release wheel (air-gapped / pinned):
-# pip install https://github.com/adamm285-dev/rattle-scales/releases/download/v0.3.1/rattle_scales-0.3.1-py3-none-any.whl
+# pip install https://github.com/adamm285-dev/rattle-scales/releases/download/v0.3.2/rattle_scales-0.3.2-py3-none-any.whl
 
 scales env-check                   # verify Rattle, antt-core, CRLF hygiene, and lockfile pins
 scales new my_crate                # scaffold a zero-Bazel crate (add --rs for dual Cargo/Rattle)
