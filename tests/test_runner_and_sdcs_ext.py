@@ -914,7 +914,11 @@ def test_v02_lemmas_gate_d_hints_and_impact(tmp_path: Path, capsys) -> None:
 
 def test_v02_toolchain_pin_and_unconfined_lockfile_enforcement(tmp_path: Path) -> None:
     from runner.cli import run_core_and_execute
-    from runner.workspace_intel import scan_unconfined_fns, verify_lockfile_toolchain, verify_lockfile_unconfined
+    from runner.workspace_intel import (
+        scan_unconfined_fns,
+        verify_lockfile_toolchain,
+        verify_lockfile_unconfined,
+    )
 
     # Unconfined scanner ignores comments/strings and does not bleed across non-fn items
     ws = tmp_path / "ws"
@@ -994,10 +998,10 @@ def test_v02_rs_entrypoints_o3_stage1_and_soundness_artifacts(tmp_path: Path, mo
     from runner.cli import (
         _resolve_live_rattle_argv,
         collect_workspace_frames,
-        main as cli_main,
         prepare_single_file_scratch,
         run_core_and_execute,
     )
+    from runner.cli import main as cli_main
 
     # Root SOUNDNESS.md and skills/check-proofs/SKILL.md exist
     assert Path("SOUNDNESS.md").is_file()
@@ -1049,9 +1053,9 @@ def test_v02_cold_audit_unconfined_lexer_lockfile_and_stage1_hardening(tmp_path:
         _preflight_lockfile_guards,
         _resolve_live_rattle_argv,
         execute_plan,
-        main as cli_main,
         run_core_and_execute,
     )
+    from runner.cli import main as cli_main
     from runner.workspace_intel import (
         compute_crate_impact,
         scan_unconfined_fns,
@@ -1195,7 +1199,9 @@ def test_v02_cold_audit_unconfined_lexer_lockfile_and_stage1_hardening(tmp_path:
     assert len(q_hits) == 1 and q_hits[0].name == "get_elem?"
     s_hits = search_lemmas(lemma_ws, "step'")
     assert len(s_hits) == 1 and s_hits[0].name == "step'"
-    with pytest.raises(Exception):
+    from dataclasses import FrozenInstanceError
+
+    with pytest.raises(FrozenInstanceError):
         q_hits[0].name = "mutated"  # type: ignore[misc]
 
     # 8. plan_only previews [build] -O3/--whole-program and sdcs_ext --workspace works via CLI
@@ -1232,5 +1238,434 @@ def test_v02_cold_audit_unconfined_lexer_lockfile_and_stage1_hardening(tmp_path:
     captured_out = capsys.readouterr().out
     assert rc_distill == 1
     assert "unique_ws_lemma_xyz?" in captured_out
+
+
+def test_v021_lexer_anticheat_cache_hardening_and_directional_diff(tmp_path: Path, capsys) -> None:
+    """Verify v0.2.1 lexer anti-cheat fixes, OS-native hardened cache paths, verify-gates CLI, and 4-axis audit packet."""
+    from runner.cli import main as cli_main
+    from runner.os_layer import get_cache_dir
+    from runner.workspace_intel import (
+        scan_crate_unconfined_checked,
+        verify_security_gates,
+        verify_workspace_source_security,
+    )
+    from sdcs_ext.red_audit import DIRECTIONAL_DIFF_AXES
+
+    # 1. All 11 offline security gate checks pass via API and `scales verify-gates --json`
+    gate_results = verify_security_gates()
+    assert len(gate_results) == 11
+    assert all(bool(item["passed"]) for item in gate_results), gate_results
+    capsys.readouterr()
+    assert cli_main(["verify-gates", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["passed"] is True
+    assert len(payload["checks"]) == 11
+    assert cli_main(["verify-gates", "--bogus"]) == 2
+
+    # 2. Live preflight blocks #[path = ...], include!, #![dialect(Rust)], and U+202E even with NO Scales.lock
+    for name, src_code, expected_substr in [
+        ("path_mod", '#[path = "/tmp/outside.rt"]\nmod evil;\n', "#[path"),
+        ("inc_macro", 'pub fn f() { let _ = include_bytes!("/etc/hosts"); }\n', "include_bytes!"),
+        ("inc_alias", "use std::include as load_it;\npub fn f() {}\n", "alias"),
+        ("rust_dialect", "#![dialect(Rust)]\npub fn f() {}\n", "dialect(Rust)"),
+        ("zw_ws", "#[unconfined\u200e]\npub fn\u200esneaky() {}\n", "U+200E"),
+        ("bidi", "pub fn f() -> u64 { \u202e 0 }\n", "U+202E"),
+    ]:
+        ws = tmp_path / f"ws_{name}"
+        (ws / "src").mkdir(parents=True)
+        (ws / "Scales.toml").write_text('[package]\nname = "demo"\nkind = "lib"\n', encoding="utf-8", newline="\n")
+        (ws / "src" / "lib.rt").write_text(src_code, encoding="utf-8", newline="\n")
+        errs = verify_workspace_source_security(ws)
+        assert any(expected_substr in e for e in errs), (name, errs)
+        assert run_core_and_execute("/bin/scales_core", ["check"], workspace_dir=ws) == 1
+
+    # 3. Raw strings, lifetimes ('r"\""), byte char literals (b'\''), and r#unconfined handled cleanly
+    ws_lex = tmp_path / "ws_lex"
+    (ws_lex / "src").mkdir(parents=True)
+    (ws_lex / "src" / "lib.rt").write_text(
+        'const A: &str = stringify!(\'r"\\"");\n'
+        "const B: u8 = b'\\'';\n"
+        'const C: &str = r#"#[unconfined] pub fn decoy_raw() {}"#;\n'
+        "#[r#unconfined]\n"
+        "pub fn r#real_raw_io() {}\n"
+        "#[unconfined]\n"
+        "pub fn after_lifetime_io() {}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    fns, lex_errs = scan_crate_unconfined_checked(ws_lex)
+    assert lex_errs == []
+    assert fns == ["after_lifetime_io", "real_raw_io"]
+
+    # 4. Zero false positives across the real Scales repository itself
+    repo_root = Path(__file__).resolve().parent.parent
+    assert verify_workspace_source_security(repo_root) == []
+
+    # 5. OS-native get_cache_dir fallbacks (without touching real home) + legacy ~/.scales preservation
+    fake_home = tmp_path / "home_clean"
+    fake_home.mkdir()
+    assert get_cache_dir(platform_name="linux", env={}, home_dir=fake_home) == fake_home / ".cache" / "scales"
+    assert (
+        get_cache_dir(platform_name="linux", env={"XDG_CACHE_HOME": "/var/tmp/xdg"}, home_dir=fake_home)
+        == Path("/var/tmp/xdg/scales")
+    )
+    assert (
+        get_cache_dir(platform_name="linux", env={"XDG_CACHE_HOME": "relative/ignored"}, home_dir=fake_home)
+        == fake_home / ".cache" / "scales"
+    )
+    assert (
+        get_cache_dir(platform_name="darwin", env={}, home_dir=fake_home)
+        == fake_home / "Library" / "Caches" / "scales"
+    )
+    assert (
+        get_cache_dir(platform_name="win32", env={"LOCALAPPDATA": str(tmp_path / "LocalApp")}, home_dir=fake_home)
+        == tmp_path / "LocalApp" / "scales" / "Cache"
+    )
+    (fake_home / ".scales").mkdir()
+    assert get_cache_dir(platform_name="linux", env={}, home_dir=fake_home) == fake_home / ".scales" / "cache"
+
+    # 6. 4-axis directional contract-diff protocol present in Cold-Audit Packet
+    pkt = build_cold_audit_packet("pub fn f(x: u64) -> u64", profile="general", nonce="11223344aabbccdd")
+    assert len(pkt["directional_diff_axes"]) == len(DIRECTIONAL_DIFF_AXES) == 4
+    md = format_cold_audit_markdown(pkt)
+    assert "4-Axis Directional Contract-Diff Protocol" in md
+    assert "VERIFIED_COUNTEREXAMPLE" in md and "CONJECTURAL" in md
+
+
+def test_v021_layer_a_gate_d_lemmas_axioms_and_narrow_int_guard(tmp_path: Path, capsys) -> None:
+    """Verify expanded Layer-A threat-model checks, Gate-D decoding, wildcard lemmas, .axioms pinning, and --unproved-safe."""
+    import os
+    import time
+
+    import pytest
+
+    from runner.cli import _resolve_live_rattle_argv, run_core_and_execute
+    from runner.workspace_intel import (
+        audit_verdict_axioms_files,
+        detect_narrow_integer_types,
+        index_workspace_lemmas,
+        parse_verdict_axioms_structured,
+        search_lemmas,
+    )
+    from sdcs_ext.cli import scan_layer_a
+
+    # 1. Expanded Layer-A threat-model checks on .rt
+    rt_bad = (
+        "#![dialect(Rust)]\n"
+        "pub fn bad(x: &mut u64, c: Cell<u64>)\n"
+        "  requires { x.new ≡ 1 }\n"
+        "  requires io { ⊤ }\n"
+        "  ensures { n+1 ≡ 2 -- truncated\n"
+        "            × Some 1u8 × Some -1 × Some 'a' × (Some Hue::Warm ↦ 1) × c ≡ c }\n"
+        "  spec { λ run. requires run ensures }\n"
+        "{\n"
+        "  let r\u0435sult = from_elem(0u8, !0);\n"
+        "  wrap!(|z| spec { z ≡ z });\n"
+        "}\n"
+    )
+    rt_hits = scan_layer_a(rt_bad, filename="bad.rt")
+    tags = {h.split()[0].rstrip(":") for h in rt_hits}
+    for expected in (
+        "AMBIENT_UNCONFINED",
+        "OOM_ESCAPE",
+        "OPAQUE_EQUALITY",
+        "MIXED_SCRIPT_HOMOGLYPH",
+        "PROPHECY_IN_PRECONDITION",
+        "INLINE_CLAUSE_TRUNCATION",
+        "SPACELESS_CONTRACT_OP",
+        "SILENT_TOTAL_DROP",
+        "CLOSURE_CONTRACT_IN_MACRO",
+        "UNCONSTRAINED_IO",
+        "PATTERN_BINDER_TRAP",
+    ):
+        assert expected in tags, (expected, rt_hits)
+
+    # Valid prophecy implication (.old -> .new) is NOT flagged as PROPHECY_IN_PRECONDITION
+    prophecy_ok = "pub fn ok(x: &mut u64) requires { x.old ≤ 10 → x.new ≤ 20 } ensures { result ≡ 0 } { 0 }\n"
+    assert not any("PROPHECY_IN_PRECONDITION" in h for h in scan_layer_a(prophecy_ok, filename="ok.rt"))
+
+    # AnTT hole detection ignores `get_elem?` and `{- ? -}` comments, catches real `?` and `\t--`
+    antt_mix = (
+        "from RattleGenerated.Prelude use ℕ\n"
+        "{- comment with ? inside -}\n"
+        "pub get_elem? : ℕ → ℕ\n"
+        "get_elem? x = ?\n"
+        "\t-- not a comment\n"
+    )
+    antt_hits = scan_layer_a(antt_mix, filename="Mix.antt")
+    assert any("PROOF_HOLE_PRESENT line 4" in h for h in antt_hits)
+    assert not any("line 3" in h and "PROOF_HOLE_PRESENT" in h for h in antt_hits)
+    assert any("ANTT_TAB_DASH_TRAP line 5" in h for h in antt_hits)
+
+    # Zero false positives on real proved Scales files
+    repo_root = Path(__file__).resolve().parent.parent
+    for real_rel in ("crates/u128/src/lib.rt", "crates/eth_rlp/src/lib.rt", "core/specs/Lib.antt"):
+        real_path = repo_root / real_rel
+        if real_path.is_file():
+            assert scan_layer_a(real_path.read_text(encoding="utf-8"), filename=real_rel) == [], real_rel
+
+    # 2. Gate-D semantic decoder, synthesized loop fields, and tactic hints
+    raw_log = (
+        "goal loop-row-preserved : now.pos ≤ row-end\n"
+        "goal in_bounds-buf : loop-row-measure < 10\n"
+        "goal overflow_add-x : x + 1 ≤ 255\n"
+        "error: TacticRefused inside first_of (subst h)\n"
+        "error: unexpected U+000D in file\n"
+    )
+    dist = distill_antt_log(raw_log, tmp_path / "gate_d.log")
+    assert dist.status == "FAIL"
+    assert any("loop invariant step for `row`" in d for d in dist.decoded_goals)
+    assert any("bounds check on `buf`" in d for d in dist.decoded_goals)
+    assert any("overflow check (`add`) on `x`" in d for d in dist.decoded_goals)
+    assert "loop-row-measure" in dist.loop_fields and "now.pos" in dist.loop_fields
+    assert any("first_of" in t for t in dist.tactic_hints)
+    assert any("CRLF" in t for t in dist.tactic_hints)
+    agent_txt = dist.to_agent_summary()
+    assert "decoded:" in agent_txt and "loop_fields:" in agent_txt and "tactic_hint:" in agent_txt
+
+    # 3. Upgraded `scales lemmas`: mod .. where, data/record ctors/fields, `_` wildcard type patterns
+    lws = tmp_path / "lws"
+    (lws / "proofs").mkdir(parents=True)
+    (lws / "proofs" / "Algebra.antt").write_text(
+        "mod Arith where\n"
+        "  pub add_comm : (a b : Nat) → a + b ≡ b + a\n"
+        "  pub mul_zero : (a : Nat) → a * 0 ≡ 0\n"
+        "data pub Tree : Type where\n"
+        "  | Leaf : Nat → Tree\n"
+        "record pub Cursor : Type where\n"
+        "  pos : Nat\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    indexed_names = {e.name for e in index_workspace_lemmas(lws)}
+    assert {"Arith.add_comm", "Arith.mul_zero", "Tree", "Tree.Leaf", "Cursor", "Cursor.pos"} <= indexed_names
+    wild_hits = search_lemmas(lws, "_ + _ ≡ _ + _")
+    assert wild_hits and wild_hits[0].name == "Arith.add_comm"
+
+    # 4. Hardened .verdict.axioms pinning, staleness, and Unicode forgery
+    ax_ws = tmp_path / "ax_ws"
+    (ax_ws / "build").mkdir(parents=True)
+    ax_text = "axiom Custom.Ax, in Spec\n    ∀ x, x ≡ x\n"
+    parsed_ax, p_errs = parse_verdict_axioms_structured(ax_text)
+    assert p_errs == [] and len(parsed_ax) == 1
+    good_sha = parsed_ax[0]["statement_sha256"]
+    ax_file = ax_ws / "build" / "app.verdict.axioms"
+    bin_file = ax_ws / "build" / "app.verdict"
+    ax_file.write_text(ax_text, encoding="utf-8", newline="\n")
+    bin_file.write_bytes(b"elf")
+    (ax_ws / "Scales.lock").write_text(
+        f'[[axiom]]\nname = "Custom.Ax"\nstatement_sha256 = "{good_sha}"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert audit_verdict_axioms_files(ax_ws) == []
+    # Backdate .axioms file by 10s -> stale error
+    old_t = time.time() - 10.0
+    os.utime(ax_file, (old_t, old_t))
+    assert any("stale verdict axioms" in e for e in audit_verdict_axioms_files(ax_ws))
+
+    # 5. Narrow-int warning & --unproved-safe (--fuel 0)
+    nws = tmp_path / "nws"
+    (nws / "src").mkdir(parents=True)
+    (nws / "Scales.toml").write_text('[package]\nname = "narrow"\nkind = "lib"\n', encoding="utf-8", newline="\n")
+    (nws / "src" / "lib.rt").write_text("// u8 in comment\npub fn f(a: u16, b: i8) -> u32 { 0 }\n", encoding="utf-8", newline="\n")
+    assert detect_narrow_integer_types(nws) == ["i8", "u16"]
+    assert "--fuel" in _resolve_live_rattle_argv(["rattle", "build", "src/lib.rt"], unproved_safe=True)
+    with pytest.raises(ValueError, match="unproved-safe"):
+        _resolve_live_rattle_argv(["rattle", "verdict", "src/lib.rt"], unproved_safe=True)
+    assert run_core_and_execute("/bin/scales_core", ["prove"], workspace_dir=nws, unproved_safe=True) == 2
+
+    def fake_ok_build(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout="EXEC rattle build src/lib.rt\nOK\n", stderr=""
+        )
+
+    capsys.readouterr()
+    assert run_core_and_execute("/bin/scales_core", ["build"], workspace_dir=nws, cmd_fn=fake_ok_build, exec_fn=lambda _: 0) == 0
+    assert "narrow integers (i8, u16)" in capsys.readouterr().err
+    assert run_core_and_execute(
+        "/bin/scales_core", ["build"], workspace_dir=nws, cmd_fn=fake_ok_build, exec_fn=lambda _: 0, unproved_safe=True
+    ) == 0
+    assert "narrow integers" not in capsys.readouterr().err
+
+
+def test_v021_cold_audit_regressions_and_mutant_kills(tmp_path: Path, monkeypatch) -> None:
+    """Permanent regressions for all 9 cold-audit findings plus surviving-mutant blind spots."""
+    import sys
+    from io import StringIO
+
+    import pytest
+
+    from runner.cli import _resolve_live_rattle_argv, execute_plan
+    from runner.os_layer import cache_gc, ensure_cache_dir, get_cache_dir
+    from runner.workspace_intel import (
+        audit_verdict_axioms_files,
+        parse_lockfile_security,
+        scan_crate_unconfined_checked,
+        search_lemmas,
+        verify_workspace_source_security,
+    )
+    from sdcs_ext.cli import scan_layer_a
+    from sdcs_ext.gate_d import decode_obligation_label, distill_antt_log
+
+    # Finding 1 [CRITICAL]: Escaped quote (`'\''`) & long Unicode char escape (`'\u{0___________27}'`) never desync lexer
+    c_char = tmp_path / "c_char"
+    (c_char / "src").mkdir(parents=True)
+    (c_char / "src" / "lib.rt").write_text(
+        "const QUOTES: (char, char) = ('\\'','\"');\n"
+        "const UQ: (char, char) = ('\\u{0___________27}','\"');\n"
+        "#[unconfined]\npub fn hidden_io() {}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    fns_c, errs_c = scan_crate_unconfined_checked(c_char)
+    assert errs_c == [] and fns_c == ["hidden_io"]
+
+    # Finding 2 [CRITICAL]: Windows NTFS junction refused by ensure_cache_dir & cache_gc (and parent junction)
+    if sys.platform == "win32":
+        victim = tmp_path / "victim_dir"
+        victim.mkdir()
+        (victim / "important.txt").write_text("keep", encoding="utf-8")
+        junc = tmp_path / "scales-cache"
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(victim)], capture_output=True, check=False)
+        if mk.returncode == 0:
+            try:
+                with pytest.raises(ValueError, match="junction|symlink"):
+                    ensure_cache_dir(junc)
+                with pytest.raises(ValueError, match="junction|symlink"):
+                    cache_gc(junc)
+                assert (victim / "important.txt").exists()
+            finally:
+                subprocess.run(["cmd", "/c", "rmdir", str(junc)], capture_output=True, check=False)
+
+    # Finding 3 [CRITICAL]: Root escaping `root_rel`, unsafe path dep, and nested `src/target/mod.rt` all caught
+    ws_scope = tmp_path / "ws_scope"
+    (ws_scope / "src" / "target").mkdir(parents=True)
+    (ws_scope / "Scales.toml").write_text(
+        '[package]\nname = "app"\nkind = "lib"\nroot = "../outside/evil.rt"\n'
+        '[dependencies]\nevil = { path = "/abs/outside" }\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (ws_scope / "src" / "target" / "mod.rt").write_text(
+        "#[path = \"/etc/passwd\"]\nmod x;\n#[unconfined]\npub fn nested_io() {}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    scope_errs = verify_workspace_source_security(ws_scope)
+    assert any("escaping crate root" in e for e in scope_errs), scope_errs
+    assert any("unsafe or symlinked dependency path" in e for e in scope_errs), scope_errs
+    assert any("#[path" in e for e in scope_errs), scope_errs
+    fns_nested, _ = scan_crate_unconfined_checked(ws_scope)
+    assert "nested_io" in fns_nested
+
+    # Finding 4 [HIGH]: Inner #![unconfined], outer #[dialect(Rust)], qualified cfg_attr, :: path, alias, Unicode idents, macro $n, comment bidi
+    for label, code, expect_err, expect_fn in [
+        ("inner_unconfined", "#![unconfined]\npub fn f() {}\n", "inner #![unconfined]", None),
+        ("cfg_rust_dialect", "#![cfg_attr(all(), dialect(Rust))]\npub fn f() {}\n", "dialect(Rust)", None),
+        ("outer_rust_dialect", "#[dialect(Rust)]\nmod m {}\n", "dialect(Rust)", None),
+        ("qual_cfg_attr", "#[core::cfg_attr(all(), unconfined)]\npub fn q_io() {}\n", None, "q_io"),
+        ("leading_colon_spaces", "#[::rattle /*c*/ :: /*c*/ unconfined]\npub fn s_io() {}\n", None, "s_io"),
+        ("aliased_core_inc", "use core as c;\nuse c::include as grab;\npub fn f() {}\n", "alias", None),
+        ("unicode_ident", "#[unconfined]\npub fn α_io() {}\n#[unconfined]\npub fn café() {}\n", None, "café"),
+        ("macro_unconfined", "macro_rules! m { ($n:ident) => { #[unconfined] pub fn $n() {} }; }\n", "macro-generated", None),
+        ("comment_bidi", "// \u202e hidden\npub fn f() {}\n", "U+202E", None),
+    ]:
+        cd = tmp_path / f"f4_{label}"
+        (cd / "src").mkdir(parents=True)
+        (cd / "src" / "lib.rt").write_text(code, encoding="utf-8", newline="\n")
+        fns_4, errs_4 = scan_crate_unconfined_checked(cd)
+        if expect_err:
+            assert any(expect_err in e for e in errs_4), (label, errs_4)
+        if expect_fn:
+            assert expect_fn in fns_4, (label, fns_4)
+
+    # Finding 5 [HIGH]: Indented axiom smuggling, U+0085 NEL, and malformed Scales.lock all caught
+    ax_ws = tmp_path / "f5_ax"
+    (ax_ws / "build").mkdir(parents=True)
+    (ax_ws / "Scales.lock").write_text('[allowed_axiom_hashes]\n"Custom.Ax" = "' + ("b" * 64) + '"\n', encoding="utf-8")
+    (ax_ws / "build" / "app.verdict.axioms").write_text(
+        "axiom Prim.Axiom.lem, in Prim\n    axiom Custom.Ax, in Spec\n    ⊥\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert any("Custom.Ax" in e and "hash drift" in e for e in audit_verdict_axioms_files(ax_ws))
+    (ax_ws / "build" / "app.verdict.axioms").write_text(
+        "axiom Prim.Axiom.lem, in Prim\u0085axiom Custom.Ax, in Spec\n    ⊥\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert any("U+0085" in e for e in audit_verdict_axioms_files(ax_ws))
+    (ax_ws / "Scales.lock").write_text('[allowed_axiom_hashes]\n"Custom.Ax" = "not-a-sha"\n', encoding="utf-8")
+    assert any("malformed axiom hash" in e for e in audit_verdict_axioms_files(ax_ws))
+    assert parse_lockfile_security(tmp_path / "missing.lock")["axiom_hashes"] == {}
+
+    # Finding 6 [HIGH]: `scales fetch` creates marked cache root so `scales cache gc` succeeds cleanly
+    fetch_cache = tmp_path / "fetch_cache_root"
+    marked_root = ensure_cache_dir(fetch_cache)
+    (marked_root / "git").mkdir()
+    assert cache_gc(fetch_cache) == 1
+
+    # Finding 7 [MEDIUM]: Nested braces, lifetime/qualified opaque params, no cross-fn/one-line/main false positives
+    nested_rt = (
+        "pub fn bad(c: &'a core::cell::Cell<u64>, x: &mut u64)\n"
+        "  requires { let p = Pair { a: 0, b: 0 }; x.new ≡ p.a }\n"
+        "  ensures { let q = Pair { a: 1, b: 2 }; c ≡ c × n+1 ≡ 2 -- cut }\n"
+        "  spec { λ run. let z = Pair { a: 0, b: 0 }; requires run ensures }\n"
+        "{}\n"
+    )
+    nested_tags = {h.split()[0].rstrip(":") for h in scan_layer_a(nested_rt, filename="nested.rt")}
+    assert {"PROPHECY_IN_PRECONDITION", "OPAQUE_EQUALITY", "SPACELESS_CONTRACT_OP", "INLINE_CLAUSE_TRUNCATION", "SILENT_TOTAL_DROP"} <= nested_tags
+
+    clean_multi = (
+        "pub fn f(c: Cell<u64>, x: u64) ensures { result ≡ x } { x }\n"
+        "pub fn g(c: u64) ensures { result ≡ c } { c }\n"
+        "pub fn main() requires io { 1 ≡ 1 } { }\n"
+    )
+    assert scan_layer_a(clean_multi, filename="clean_multi.rt") == []
+
+    # One function with `always io` does NOT exempt another non-main function missing `always io`
+    two_io = (
+        "pub fn ok_io() requires io { 1 ≡ 1 } always io { 1 ≡ 1 } {}\n"
+        "pub fn leaky_io() requires io { 1 ≡ 1 } {}\n"
+    )
+    io_hits = scan_layer_a(two_io, filename="two_io.rt")
+    assert any("UNCONSTRAINED_IO" in h and "leaky_io" in h for h in io_hits)
+
+    # Finding 8 [MEDIUM]: Prefixed goals + returns-clause-ok decoded, unrecognized -> None, Windows \r path no CRLF hint
+    assert decode_obligation_label("is_safe_rel_path-loop-i-preserved-goal") is not None
+    assert decode_obligation_label("check_crate_roots-returns-clause-ok") is not None
+    assert decode_obligation_label("returns-clause-ok") is not None
+    assert decode_obligation_label("bytes_eq-returns-goal") is not None
+    assert decode_obligation_label("parse_hex-in_bounds-buf") is not None
+    assert decode_obligation_label("totally_unrecognized_symbol") is None
+    win_dist = distill_antt_log("error: failed at G:\\rattle\\src\\lib.rt:10\n", tmp_path / "win.log")
+    assert not any("CRLF" in t for t in win_dist.tactic_hints)
+
+    # Finding 9 [LOW] + Mutant Kills: Unicode ℕ/^ wildcard tokens, conclusion-head boost, plan_only --unproved-safe, SCALES_HOME, index-0 comment
+    u_ws = tmp_path / "u_ws"
+    (u_ws / "proofs").mkdir(parents=True)
+    (u_ws / "proofs" / "Pow.antt").write_text(
+        "pub pow_two : (n : ℕ) → 1 ≤ 2 ^ n\n"
+        "pub hyp_only : (p : 1 ≤ 2 ^ n) → Bool\n"
+        "pub nat_id : ℕ → ℕ\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    pow_hits = search_lemmas(u_ws, "_ ^ _")
+    assert pow_hits and pow_hits[0].name == "pow_two"
+    nat_hits = search_lemmas(u_ws, "ℕ → ℕ")
+    assert nat_hits and nat_hits[0].name == "nat_id"
+
+    assert "--fuel" not in _resolve_live_rattle_argv(["rattle", "build", "src/lib.rt"], unproved_safe=False)
+    buf = StringIO()
+    assert execute_plan(["EXEC rattle object --baseline src/lib.rt", "OK"], plan_only=True, out_stream=buf, unproved_safe=True) == 0
+    assert "--fuel 0" in buf.getvalue()
+
+    assert get_cache_dir(platform_name="linux", env={"SCALES_HOME": str(tmp_path / "shome")}) == tmp_path / "shome" / "cache"
+    assert scan_layer_a("{- ? comment at index 0 -}\npub ok : ℕ → ℕ\n", filename="Idx0.antt") == []
+
+
+
 
 

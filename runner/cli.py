@@ -24,20 +24,24 @@ from runner.os_layer import (
     ensure_cache_dir,
     fetch_git_rev,
     get_cache_dir,
-    hash_tree,  # noqa: F401
+    hash_tree,
     scaffold_new_crate,
     walk_workspace_files,
 )
 from runner.workspace_intel import (
     _parse_scales_manifest,
+    audit_verdict_axioms_files,
     compute_crate_impact,
     compute_file_sha256,
+    detect_narrow_integer_types,
     discover_workspace_crates,
     parse_lockfile_security,
     scan_unconfined_fns,
     search_lemmas,
     verify_lockfile_toolchain,
     verify_lockfile_unconfined,
+    verify_security_gates,
+    verify_workspace_source_security,
 )
 
 DEFAULT_MEMORY_BUDGET_GB = 48.0
@@ -262,8 +266,9 @@ def _resolve_live_rattle_argv(
     tokens: list[str],
     workspace_dir: Path | None = None,
     stage1: bool = False,
+    unproved_safe: bool = False,
 ) -> list[str]:
-    """Resolve `rattle` executable path and optional -O3/--whole-program or --stage1 fast-unproved flags."""
+    """Resolve `rattle` executable path and optional -O3/--whole-program, --stage1, or --unproved-safe (--fuel 0)."""
     if not tokens or tokens[0] != "rattle":
         return tokens
     step = tokens[1] if len(tokens) >= 2 else ""
@@ -271,11 +276,15 @@ def _resolve_live_rattle_argv(
     use_stage1 = stage1 or os.environ.get("SCALES_STAGE1", "").strip() == "1"
     if use_stage1 and step in proved_steps:
         raise ValueError(f"{APP_NAME}: --stage1 bootstrap compiler is forbidden for proved step {step!r}")
+    if unproved_safe and step in proved_steps:
+        raise ValueError(f"{APP_NAME}: --unproved-safe is only for unproved builds, not proved step {step!r}")
     if use_stage1:
         rattle_bin = os.environ.get("RATTLE_STAGE1_BIN", "/root/src/rattle/rattle/build/stage1/bootstrap")
     else:
         rattle_bin = os.environ.get("RATTLE_BIN", "/root/src/rattle/rattle/build/rattle")
     resolved = [rattle_bin] + tokens[1:]
+    if unproved_safe and step in ("build", "object") and "--fuel" not in resolved:
+        resolved = resolved[:2] + ["--fuel", "0"] + resolved[2:]
     if workspace_dir is not None and (workspace_dir / "Scales.toml").is_file():
         try:
             manifest = _parse_scales_manifest(workspace_dir / "Scales.toml")
@@ -314,6 +323,8 @@ def execute_plan(
     require_ok_sentinel: bool = False,
     require_nonempty_exec: bool = False,
     allow_unproved: bool = True,
+    stage1: bool = False,
+    unproved_safe: bool = False,
 ) -> int:
     out = out_stream or sys.stdout
     if not math.isfinite(memory_budget_gb) or memory_budget_gb <= 0:
@@ -361,7 +372,12 @@ def execute_plan(
                 try:
                     preview_toks = shlex.split(cmd_str)
                     if preview_toks and preview_toks[0] == "rattle":
-                        resolved_preview = _resolve_live_rattle_argv(preview_toks, workspace_dir=ws)
+                        resolved_preview = _resolve_live_rattle_argv(
+                            preview_toks,
+                            workspace_dir=ws,
+                            stage1=stage1,
+                            unproved_safe=unproved_safe,
+                        )
                         print(" ".join(["rattle"] + resolved_preview[1:]), file=out)
                     else:
                         print(cmd_str, file=out)
@@ -539,13 +555,15 @@ def _preflight_lockfile_guards(
     rattle_sha256: str | None = None,
     stage1: bool = False,
 ) -> list[str]:
-    """Enforce Scales.lock rattle_toolchain_sha256, checked_logic_sha256, and unconfined_fns surface pins."""
+    """Enforce source security (#[path], include!, invisible/bidi Unicode) and Scales.lock toolchain/unconfined pins."""
+    errors: list[str] = list(verify_workspace_source_security(ws))
     lock_path = ws / "Scales.lock"
     if not lock_path.exists() and not lock_path.is_symlink():
-        return []
+        return errors
     meta = parse_lockfile_security(lock_path)
-    errors: list[str] = list(meta.get("errors", []))  # type: ignore[arg-type]
-    if errors:
+    lock_errors: list[str] = list(meta.get("errors", []))  # type: ignore[arg-type]
+    if lock_errors:
+        errors.extend(lock_errors)
         return errors
     if meta["rattle_toolchain_sha256"] is not None or meta["checked_logic_sha256"] is not None:
         live_sha = rattle_sha256
@@ -561,7 +579,9 @@ def _preflight_lockfile_guards(
                 actual_logic_sha256=live_logic,
             )
         )
-    errors.extend(verify_lockfile_unconfined(ws))
+    for err in verify_lockfile_unconfined(ws):
+        if err not in errors:
+            errors.append(err)
     return errors
 
 
@@ -574,6 +594,7 @@ def run_core_and_execute(
     plan_only: bool = False,
     memory_budget_gb: float = DEFAULT_MEMORY_BUDGET_GB,
     stage1: bool = False,
+    unproved_safe: bool = False,
     rattle_sha256: str | None = None,
 ) -> int:
     """Fail closed on lockfile drift, non-zero core exit, truncated stdout, empty plans, disallowed axioms, or transcript drift."""
@@ -583,6 +604,16 @@ def run_core_and_execute(
     if effective_stage1 and sub == "prove":
         sys.stderr.write(f"{APP_NAME}: --stage1 is forbidden for `scales prove` (unproved builds only)\n")
         return 2
+    if unproved_safe and sub == "prove":
+        sys.stderr.write(f"{APP_NAME}: --unproved-safe is only for unproved builds, not `scales prove`\n")
+        return 2
+    if sub in ("build", "run") and not plan_only and not unproved_safe:
+        narrow_types = detect_narrow_integer_types(ws)
+        if narrow_types:
+            sys.stderr.write(
+                f"[WARN] {APP_NAME}: unproved `{sub}` detected narrow integers ({', '.join(narrow_types)}); "
+                "upstream unproved specialization can drop narrow-width masking unless `--unproved-safe` (--fuel 0) or `scales prove` is used.\n"
+            )
     if sub in ("check", "build", "prove", "plan", "run"):
         guard_errors = _preflight_lockfile_guards(
             ws,
@@ -606,7 +637,7 @@ def run_core_and_execute(
     transcript: list[dict[str, object]] = []
     live_exec = exec_fn or (
         lambda cmd: run_host_cmd(
-            _resolve_live_rattle_argv(cmd, workspace_dir=ws, stage1=effective_stage1),
+            _resolve_live_rattle_argv(cmd, workspace_dir=ws, stage1=effective_stage1, unproved_safe=unproved_safe),
             cwd=ws,
         ).returncode
     )
@@ -620,6 +651,8 @@ def run_core_and_execute(
         require_ok_sentinel=True,
         require_nonempty_exec=(sub in ("build", "prove", "run") and not plan_only),
         allow_unproved=(sub != "prove"),
+        stage1=effective_stage1,
+        unproved_safe=unproved_safe,
     )
     if rc != 0 or plan_only:
         return rc
@@ -627,6 +660,11 @@ def run_core_and_execute(
         mismatch = _verify_verdict_binary_identity(ws)
         if mismatch:
             sys.stderr.write(mismatch + "\n")
+            return 1
+        ax_audit_errs = audit_verdict_axioms_files(ws)
+        if ax_audit_errs:
+            for msg in ax_audit_errs:
+                sys.stderr.write(msg + "\n")
             return 1
         axiom_lines = _collect_verdict_axiom_lines(ws)
         ax_wire = ["MODE verdict-axioms"]
@@ -704,10 +742,29 @@ def main(argv: list[str] | None = None) -> int:
         if sys.stdout.isatty() and "--agent" not in args and "--json" not in args:
             print(SCALES_BANNER)
         print(
-            f"Usage: {APP_NAME} <new|check|build|prove|run|plan|tree|lemmas|impact|fetch|vendor|cache|audit> [options]"
+            f"Usage: {APP_NAME} <new|check|build|prove|run|plan|tree|lemmas|impact|verify-gates|fetch|vendor|cache|audit> [options]"
         )
         return 0
     sub = args[0]
+    if sub == "verify-gates":
+        as_json = False
+        for tok in args[1:]:
+            if tok == "--json":
+                as_json = True
+            else:
+                sys.stderr.write(f"{APP_NAME} verify-gates: unknown option {tok!r}\n")
+                return 2
+        checks = verify_security_gates()
+        all_ok = all(bool(item["passed"]) for item in checks)
+        if as_json:
+            print(json.dumps({"passed": all_ok, "checks": checks}, indent=2))
+        else:
+            for item in checks:
+                status = "PASS" if item["passed"] else "FAIL"
+                print(f"[{status}] {item['check']}: {item['detail']}")
+            passed_n = sum(1 for item in checks if item["passed"])
+            print(f"{APP_NAME} verify-gates: {passed_n}/{len(checks)} security checks passed")
+        return 0 if all_ok else 1
     if sub == "audit":
         return subprocess.run([sys.executable, "-m", "sdcs_ext.cli"] + args[1:], check=False).returncode
     if sub == "lemmas":
@@ -821,7 +878,7 @@ def main(argv: list[str] | None = None) -> int:
         if len(args) < 3 or len(args) > 4:
             sys.stderr.write(f"Usage: {APP_NAME} {sub} <https_url> <sha40> [tree_hash]\n")
             return 2
-        dest = Path("vendor") if sub == "vendor" else get_cache_dir() / "git"
+        dest = Path("vendor") if sub == "vendor" else ensure_cache_dir() / "git"
         tree_hash = args[3] if len(args) == 4 else None
         fetch_git_rev(args[1], args[2], dest, expected_tree_hash=tree_hash)
         print(f"{APP_NAME}: fetched {args[2]} into {dest}")
@@ -830,6 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     memory_budget_gb = DEFAULT_MEMORY_BUDGET_GB
     strict_core = False
     stage1 = False
+    unproved_safe = False
     show_io = False
     clean_rest: list[str] = []
     i = 1
@@ -840,6 +898,9 @@ def main(argv: list[str] | None = None) -> int:
             i += 1
         elif tok == "--stage1":
             stage1 = True
+            i += 1
+        elif tok == "--unproved-safe":
+            unproved_safe = True
             i += 1
         elif tok == "--io" and sub == "tree":
             show_io = True
@@ -876,6 +937,7 @@ def main(argv: list[str] | None = None) -> int:
                 workspace_dir=scratch,
                 memory_budget_gb=memory_budget_gb,
                 stage1=stage1,
+                unproved_safe=unproved_safe,
             )
             if rc != 0:
                 return rc
@@ -889,6 +951,7 @@ def main(argv: list[str] | None = None) -> int:
         plan_only=(sub == "plan"),
         memory_budget_gb=memory_budget_gb,
         stage1=stage1,
+        unproved_safe=unproved_safe,
     )
     if rc != 0:
         return rc

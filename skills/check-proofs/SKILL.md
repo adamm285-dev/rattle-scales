@@ -49,6 +49,12 @@ Before running live proof commands, confirm:
    scales audit --spec <file.rt> --mutate --theorem-cmd "<rattle theorem ...>" --agent
    ```
 
+## AnTT Proof Patterns & Traps (Parsers & Bounded Loops)
+
+- **Base-2 inductive counter bounds (avoid opaque `16 ^ k`):** AnTT's `grind` reduces powers of `2` (`2 ^ n`) natively while leaving `16 ^ n` opaque. For hex or multi-bit accumulators, state loop invariants as `acc < 2 ^ (4 * positive_part now.k)` paired with `now.k ≤ 4` and discharge with `grind (pow-suc, one-le-pow)` (pattern validated in `Zdgsd/rattle-json`).
+- **Monotonic cursor invariants on parser structs:** Pair an `in_bounds` invariant (`p.pos ≤ p.len`) with a `pos-monotone` postcondition (`old.pos ≤ new.pos`, or strict `old.pos < new.pos` on progress steps) so nested byte-parser loops discharge termination measures without manual induction.
+- **Keep `PartPasses` MIR variable count small:** Split multi-step `Vec::push` builders into small `#[total]` helpers when `rattle typing` reports `PartPasses` `false`.
+
 ## Honest Reporting Rules
 
 - **Full functional contracts proved (0 crate axioms, zero `= ⊤` stubs):** `scales_core` (`38/38` `pub fn`s: `contracts` + `theorem` + `typing` + `antt-core --kernel both`), `scales_u128` (`6/6`), `vault_ledger` (`6/6`), `bridge_codec` (`3` `pub fn`s + `1` private helper), and `trace_cli` (`verdict` + `antt-core --kernel both`).

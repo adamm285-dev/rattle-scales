@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -44,26 +45,105 @@ def detect_backend(
     return "docker"
 
 
-def get_cache_dir() -> Path:
-    if env_cache := os.environ.get("SCALES_CACHE_DIR"):
+def get_cache_dir(
+    platform_name: str | None = None,
+    env: dict[str, str] | None = None,
+    home_dir: Path | None = None,
+) -> Path:
+    """Resolve Scales cache dir: explicit env overrides -> legacy ~/.scales if present -> OS-native cache dir."""
+    env_map = env if env is not None else os.environ
+    if env_cache := env_map.get("SCALES_CACHE_DIR"):
         return Path(env_cache)
-    home = Path(os.environ.get("SCALES_HOME", Path.home() / ".scales"))
-    return home / "cache"
+    if env_home := env_map.get("SCALES_HOME"):
+        return Path(env_home) / "cache"
+    home = home_dir or Path.home()
+    legacy = home / ".scales"
+    if legacy.exists():
+        return legacy / "cache"
+    plat = platform_name or sys.platform
+    if plat in ("win32", "cygwin", "msys"):
+        local_app = env_map.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else (home / "AppData" / "Local")
+        return base / APP_NAME / "Cache"
+    if plat == "darwin":
+        return home / "Library" / "Caches" / APP_NAME
+    xdg = env_map.get("XDG_CACHE_HOME", "").strip()
+    if xdg and (xdg.startswith("/") or Path(xdg).is_absolute()):
+        return Path(xdg) / APP_NAME
+    return home / ".cache" / APP_NAME
+
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Detect POSIX symlinks AND Windows NTFS junctions / reparse points."""
+    if path.is_symlink():
+        return True
+    is_junc = getattr(os.path, "isjunction", None)
+    if callable(is_junc):
+        try:
+            if is_junc(str(path)):
+                return True
+        except OSError:
+            pass
+    try:
+        st = os.lstat(str(path))
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_attr)
+
+
+def _validate_private_dir_security(target: Path, *, allow_missing: bool) -> None:
+    """Fail closed on symlinks/junctions (including trailing-slash lstat & Scales parent dirs), non-dirs, and POSIX wrong-UID/group-writable dirs."""
+    # Path(target) strips any trailing slash/dot so POSIX lstat never follows a leaf symlink.
+    norm = Path(target)
+    if _is_symlink_or_junction(norm):
+        raise ValueError(f"{APP_NAME}: refusing symlink or junction cache directory: {target}")
+    # Also reject a symlinked/junctioned Scales-owned parent container (e.g. ~/.scales or %LOCALAPPDATA%/scales)
+    parent = norm.parent
+    if parent != norm and parent.name.lower() in (".scales", APP_NAME) and _is_symlink_or_junction(parent):
+        raise ValueError(f"{APP_NAME}: refusing symlink or junction parent cache directory: {parent}")
+    try:
+        st = os.lstat(str(norm))
+    except FileNotFoundError:
+        if allow_missing:
+            return
+        raise ValueError(f"{APP_NAME}: target directory missing: {target}") from None
+    except OSError as exc:
+        raise ValueError(f"{APP_NAME}: cannot inspect directory {target}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{APP_NAME}: refusing symlink cache directory: {target}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{APP_NAME}: refusing non-directory cache path: {target}")
+    if os.name == "posix" and hasattr(os, "geteuid"):
+        uid = os.geteuid()
+        if st.st_uid != uid:
+            raise ValueError(f"{APP_NAME}: refusing cache directory owned by uid {st.st_uid} (expected {uid}): {target}")
+        mode = st.st_mode & 0o777
+        if mode & 0o022:
+            raise ValueError(f"{APP_NAME}: refusing group/world-writable cache directory (mode {mode:04o}): {target}")
 
 
 def ensure_cache_dir(cache_dir: Path | None = None) -> Path:
-    target = cache_dir or get_cache_dir()
-    target.mkdir(parents=True, exist_ok=True)
+    target = Path(cache_dir) if cache_dir is not None else get_cache_dir()
+    _validate_private_dir_security(target, allow_missing=True)
+    if not target.exists():
+        target.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(target, 0o700)
+    _validate_private_dir_security(target, allow_missing=False)
     marker = target / CACHE_MARKER
+    if _is_symlink_or_junction(marker):
+        raise ValueError(f"{APP_NAME}: refusing symlink cache marker: {marker}")
     if not marker.exists():
         marker.write_text("scales-cache\n", encoding="utf-8", newline="\n")
     return target
 
 
 def cache_gc(cache_dir: Path | None = None) -> int:
-    target = cache_dir or get_cache_dir()
-    if target.is_symlink():
-        raise ValueError(f"{APP_NAME}: refusing cache_gc on symlink: {target}")
+    target = Path(cache_dir) if cache_dir is not None else get_cache_dir()
+    _validate_private_dir_security(target, allow_missing=True)
     resolved = target.resolve()
     if len(resolved.parts) <= 2:
         raise ValueError(f"{APP_NAME}: refusing cache_gc on shallow/root path: {target}")
@@ -71,8 +151,7 @@ def cache_gc(cache_dir: Path | None = None) -> int:
         raise ValueError(f"{APP_NAME}: refusing cache_gc on home directory: {target}")
     if not target.exists():
         return 0
-    if not target.is_dir():
-        raise ValueError(f"{APP_NAME}: refusing cache_gc on non-directory path: {target}")
+    _validate_private_dir_security(target, allow_missing=False)
     marker = target / CACHE_MARKER
     has_marker = (not marker.is_symlink()) and marker.is_file()
     if not has_marker and resolved.name not in SAFE_CACHE_DIR_NAMES:
@@ -192,6 +271,8 @@ def fetch_git_rev(
                 raise RuntimeError(f"{APP_NAME}: cached checkout has dirty/tampered working tree for {rev}")
         return dest
 
+    if _is_symlink_or_junction(store_dir):
+        raise ValueError(f"{APP_NAME}: refusing symlink or junction git store directory: {store_dir}")
     store_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=f".tmp_{rev}_", dir=store_dir))
     runner = run_fn or (lambda cmd, cwd=None: subprocess.run(cmd, cwd=cwd, check=False).returncode)

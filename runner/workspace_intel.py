@@ -5,12 +5,18 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import tomllib
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from runner.os_layer import APP_NAME, SAFE_CRATE_RE, walk_workspace_files
+import tomllib
+
+from runner.os_layer import (
+    APP_NAME,
+    SAFE_CRATE_RE,
+    _is_symlink_or_junction,
+    walk_workspace_files,
+)
 
 SCAN_SKIP_DIRS = frozenset(
     {".git", "target", "build", ".scales_cache", "node_modules", "__pycache__", ".venv", "venv"}
@@ -19,13 +25,45 @@ SCAN_SKIP_DIRS = frozenset(
 MAX_INTEL_FILE_BYTES = 2 * 1024 * 1024
 SHA64_RE = re.compile(r"^[0-9a-f]{64}$")
 
-# AnTT public lemma / abbrev / data / record headers (preserves ?, ', - suffixes)
+# AnTT public lemma / abbrev / data / record / instance / unfoldable / axiom / pattern headers
 ANTT_PUB_DECL_RE = re.compile(
-    r"^(?:(abbrev|data|record)\s+pub|pub(?:\s+(abbrev|data|record))?)\s+"
+    r"^(?:(abbrev|data|record|instance|unfoldable|pattern|axiom)\s+pub|"
+    r"pub(?:\s+(abbrev|data|record|instance|unfoldable|pattern|axiom))?)\s+"
     r"([A-Za-z_][A-Za-z0-9_?'\-]*)(?=$|\s|:|\(|\[|\{)(.*)$"
 )
+ANTT_MOD_WHERE_RE = re.compile(r"^(?:pub\s+)?mod\s+([A-Za-z_][A-Za-z0-9_.\-]*)\s+where\b")
+ANTT_CTOR_OR_FIELD_RE = re.compile(r"^(?:\|\s*)?([A-Za-z_][A-Za-z0-9_?'\-]*)\s*:(.*)$")
 ANTT_IGNORE_FIRST = frozenset({"from", "mod", "use", "where", "open"})
 ANTT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_?'\-]*")
+SIG_ATOM_RE = re.compile(r"->|→|≡|≤|≥|≠|×|ℕ|∷|\^|\+|-|\*|/|<|>|=|\(|\)|\[|\]|_|\b[A-Za-z_][A-Za-z0-9_?'\-]*\b|[0-9]+")
+NARROW_INT_TYPE_RE = re.compile(r"\b(?:u8|u16|i8|i16)\b")
+VERDICT_AXIOM_HDR_RE = re.compile(r"^axiom\s+([^\s,]+)")
+AXIOM_FORGERY_CHARS = frozenset(
+    {
+        "\u000b",
+        "\u000c",
+        "\u0085",
+        "\u00ad",
+        "\u061c",
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u200e",
+        "\u200f",
+        "\u2028",
+        "\u2029",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\ufeff",
+    }
+)
 ANTT_NOISE_TOKENS = frozenset(
     {
         "goal",
@@ -79,10 +117,46 @@ ANTT_OBLIGATION_SUFFIXES = (
     "-goal",
 )
 
-UNCONFINED_EXACT_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*::)*unconfined$")
-CFG_ATTR_UNCONFINED_RE = re.compile(r"^cfg_attr\s*\(.*\bunconfined\b.*\)$", re.DOTALL)
-IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+UNCONFINED_EXACT_RE = re.compile(r"^(?:::)?(?:(?:r#)?[^\W\d]\w*::)*(?:r#)?unconfined$")
+CFG_ATTR_UNCONFINED_RE = re.compile(
+    r"^(?:::)?(?:(?:r#)?[^\W\d]\w*::)*(?:r#)?cfg_attr\s*\(.*\b(?:r#)?unconfined\b.*\)$", re.DOTALL
+)
+RUST_DIALECT_ATTR_RE = re.compile(
+    r"^(?:::)?(?:(?:r#)?[^\W\d]\w*::)*(?:r#)?dialect\s*\(\s*(?:r#)?Rust\s*\)$"
+)
+CFG_ATTR_RUST_DIALECT_RE = re.compile(
+    r"^(?:::)?(?:(?:r#)?[^\W\d]\w*::)*(?:r#)?cfg_attr\s*\(.*\b(?:r#)?dialect\s*\(\s*(?:r#)?Rust\s*\).*\)$",
+    re.DOTALL,
+)
+PATH_ATTR_RE = re.compile(r"^(?:::)?(?:(?:r#)?[^\W\d]\w*::)*(?:r#)?path\s*=")
+CFG_ATTR_PATH_RE = re.compile(
+    r"^(?:::)?(?:(?:r#)?[^\W\d]\w*::)*(?:r#)?cfg_attr\s*\(.*\b(?:r#)?path\s*=.*\)$", re.DOTALL
+)
+INCLUDE_MACRO_RE = re.compile(r"\b(?:r#)?(include|include_str|include_bytes)\s*!")
+USE_INCLUDE_ALIAS_RE = re.compile(r"\buse\b[^;]*::[^;]*\b(?:r#)?(include|include_str|include_bytes)\b")
+RAW_IDENT_RE = re.compile(r"r#[^\W\d]\w*|[^\W\d]\w*")
 FN_MODIFIERS = frozenset({"pub", "default", "const", "async", "unsafe", "extern"})
+
+# Rust Reference UAX #31 Pattern_White_Space (exact 11 code points)
+RUST_PATTERN_WHITESPACE = frozenset(
+    {"\u0009", "\u000a", "\u000b", "\u000c", "\u000d", "\u0020", "\u0085", "\u200e", "\u200f", "\u2028", "\u2029"}
+)
+INVISIBLE_PATTERN_WS = frozenset({"\u200e", "\u200f"})
+BIDI_TROJAN_CONTROLS = frozenset(
+    {
+        "\u061c",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+    }
+)
+SUSPICIOUS_UNICODE_CONTROLS = BIDI_TROJAN_CONTROLS | frozenset({"\u200b", "\u200c", "\u200d", "\ufeff"})
 
 
 @dataclass(frozen=True)
@@ -142,32 +216,90 @@ def _read_bounded_text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def _resolve_relative_no_symlink(base_dir: Path, rel_path: str) -> Path | None:
-    """Resolve a relative path from base_dir while rejecting absolute paths, NULs, and any symlink component."""
+def _resolve_relative_no_symlink(
+    base_dir: Path,
+    rel_path: str,
+    allow_parent_escape: bool = True,
+) -> Path | None:
+    """Resolve a relative path from base_dir while rejecting absolute paths, NULs, symlinks/junctions, and optional parent escapes."""
     if not rel_path or "\x00" in rel_path:
         return None
     norm = rel_path.replace("\\", "/")
     if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
         return None
     cur = base_dir
-    if cur.is_symlink():
+    if _is_symlink_or_junction(cur):
         return None
     for part in norm.split("/"):
         if not part or part == ".":
             continue
         if part == "..":
+            if not allow_parent_escape:
+                return None
             cur = cur.parent
-            if cur.is_symlink():
+            if _is_symlink_or_junction(cur):
                 return None
         else:
             cur = cur / part
-            if cur.is_symlink():
+            if _is_symlink_or_junction(cur):
                 return None
+    if not allow_parent_escape:
+        try:
+            cur.resolve().relative_to(base_dir.resolve())
+        except (OSError, ValueError):
+            return None
     return cur
 
 
+def _split_sig_atoms(text: str) -> list[str]:
+    norm = text.replace("->", "→")
+    return [tok.lower() for tok in SIG_ATOM_RE.findall(norm)]
+
+
+def _extract_conclusion_atoms(sig: str) -> list[str]:
+    norm = sig.replace("->", "→")
+    if "→" in norm:
+        tail = norm.rsplit("→", 1)[1]
+    elif ":" in norm:
+        tail = norm.split(":", 1)[1]
+    else:
+        tail = norm
+    return _split_sig_atoms(tail)
+
+
+def _wildcard_pattern_score(query_atoms: list[str], sig_atoms: list[str], concl_atoms: list[str]) -> int:
+    """Ordered subsequence matcher supporting `_` wildcards with contiguous-run and conclusion-head bonuses."""
+    if not query_atoms or not sig_atoms:
+        return 0
+    qi = 0
+    matched_positions: list[int] = []
+    for si, stok in enumerate(sig_atoms):
+        if qi >= len(query_atoms):
+            break
+        qtok = query_atoms[qi]
+        if qtok == "_" or stok == qtok:
+            matched_positions.append(si)
+            qi += 1
+    if qi < len(query_atoms):
+        return 0
+    score = 20
+    # Reward contiguous literal matches
+    for idx in range(1, len(matched_positions)):
+        if matched_positions[idx] == matched_positions[idx - 1] + 1:
+            score += 12
+    # Reward matches concentrated inside the conclusion after final arrow
+    lit_q = [t for t in query_atoms if t != "_"]
+    if lit_q and concl_atoms:
+        concl_set = set(concl_atoms)
+        hits_in_concl = sum(1 for t in lit_q if t in concl_set)
+        score += int(20 * hits_in_concl / max(len(concl_atoms), 1))
+        if lit_q[0] == concl_atoms[0]:
+            score += 15
+    return score
+
+
 def index_workspace_lemmas(workspace_dir: Path) -> list[LemmaEntry]:
-    """Deterministically index all public lemmas, abbrevs, data, and records across workspace .antt files."""
+    """Deterministically index public lemmas, abbrevs, data/record constructors/fields, and mod .. where blocks."""
     if not workspace_dir.is_dir():
         return []
     entries: list[LemmaEntry] = []
@@ -178,70 +310,139 @@ def index_workspace_lemmas(workspace_dir: Path) -> list[LemmaEntry]:
             text = _read_bounded_text(path)
         except (OSError, ValueError):
             continue
-        lines = text.splitlines()
+        lines = [ln.rstrip("\r") for ln in text.split("\n")]
+        mod_stack: list[tuple[int, str]] = []
+        active_type_block: tuple[int, str, str] | None = None
         i = 0
         while i < len(lines):
             raw = lines[i]
             stripped = raw.strip()
-            if not stripped or stripped.startswith("--") or raw[:1].isspace():
+            if not stripped or stripped.startswith("--"):
                 i += 1
                 continue
+            indent = len(raw) - len(raw.lstrip(" "))
+            while mod_stack and indent <= mod_stack[-1][0]:
+                mod_stack.pop()
+            if active_type_block is not None and indent <= active_type_block[0]:
+                active_type_block = None
+
+            m_mod = ANTT_MOD_WHERE_RE.match(stripped)
+            if m_mod:
+                mod_stack.append((indent, m_mod.group(1).strip()))
+                active_type_block = None
+                i += 1
+                continue
+
+            # Inside a `data`/`record` declaration block, index constructors or fields
+            if active_type_block is not None and indent > active_type_block[0]:
+                m_cf = ANTT_CTOR_OR_FIELD_RE.match(stripped)
+                if m_cf:
+                    cf_name = m_cf.group(1).strip()
+                    cf_rest = m_cf.group(2).split("--", 1)[0].strip()
+                    parent_kind, parent_name = active_type_block[1], active_type_block[2]
+                    qual = f"{parent_name}.{cf_name}"
+                    sig = re.sub(r"\s+", " ", f"{qual} : {cf_rest}").strip()
+                    if len(sig) > 200:
+                        sig = sig[:197] + "..."
+                    entries.append(
+                        LemmaEntry(
+                            name=qual,
+                            kind="ctor" if parent_kind == "data" else "field",
+                            file=rel,
+                            line=i + 1,
+                            signature=sig,
+                        )
+                    )
+                i += 1
+                continue
+
+            # Only parse declarations at current module indentation level
+            expected_min = (mod_stack[-1][0] + 1) if mod_stack else 0
+            if (not mod_stack and indent > 0) or (mod_stack and indent < expected_min):
+                i += 1
+                continue
+
             m = ANTT_PUB_DECL_RE.match(stripped)
             if not m:
                 i += 1
                 continue
             kind = (m.group(1) or m.group(2) or "lemma").strip()
-            name = m.group(3).strip()
-            if name in ANTT_IGNORE_FIRST:
+            bare_name = m.group(3).strip()
+            if bare_name in ANTT_IGNORE_FIRST:
                 i += 1
                 continue
+            prefix = ".".join(mod_name for _, mod_name in mod_stack)
+            full_name = f"{prefix}.{bare_name}" if prefix else bare_name
             rest = m.group(4).split("--", 1)[0].strip()
-            sig_parts = [f"{name} {rest}".strip()] if rest else [name]
+            sig_parts = [f"{full_name} {rest}".strip()] if rest else [full_name]
+            if kind in ("data", "record"):
+                active_type_block = (indent, kind, full_name)
+                sig = re.sub(r"\s+", " ", " ".join(sig_parts)).strip()
+                if len(sig) > 200:
+                    sig = sig[:197] + "..."
+                entries.append(LemmaEntry(name=full_name, kind=kind, file=rel, line=i + 1, signature=sig))
+                i += 1
+                continue
             j = i + 1
             while j < len(lines) and len(" ".join(sig_parts)) < 220:
                 nxt = lines[j]
                 nxt_strip = nxt.strip()
                 if not nxt_strip or nxt_strip.startswith("--"):
                     break
-                if not nxt[:1].isspace():
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+                if nxt_indent <= indent:
                     break
                 clean_nxt = nxt_strip.split("--", 1)[0].strip()
-                if clean_nxt.startswith("|") or clean_nxt.startswith("="):
+                if clean_nxt.startswith(("|", "=")):
                     break
                 sig_parts.append(clean_nxt)
                 j += 1
             sig = re.sub(r"\s+", " ", " ".join(sig_parts)).strip()
             if len(sig) > 200:
                 sig = sig[:197] + "..."
-            entries.append(LemmaEntry(name=name, kind=kind, file=rel, line=i + 1, signature=sig))
+            entries.append(LemmaEntry(name=full_name, kind=kind, file=rel, line=i + 1, signature=sig))
             i = j
     entries.sort(key=lambda e: (e.name, e.file, e.line))
     return entries
 
 
 def search_lemmas(workspace_dir: Path, query: str, limit: int = 10) -> list[LemmaEntry]:
-    """Search indexed workspace lemmas by symbol name or signature substring."""
+    """Search indexed workspace lemmas by name, segment, or `_`-wildcard type signature pattern."""
     q = query.strip()
     if not q:
         return index_workspace_lemmas(workspace_dir)[:limit]
     ql = q.lower()
-    ranked: list[tuple[int, str, str, int, LemmaEntry]] = []
+    q_norm = ql.replace("-", "_")
+    q_atoms = _split_sig_atoms(q)
+    is_type_pattern = ("_" in q_atoms) or any(op in q for op in ("→", "->", "≡", "=", "+", "≤", "<", "×"))
+    ranked: list[tuple[int, int, str, str, int, LemmaEntry]] = []
     for entry in index_workspace_lemmas(workspace_dir):
         nl = entry.name.lower()
+        nl_bare = nl.rsplit(".", 1)[-1]
+        nl_norm = nl_bare.replace("-", "_")
         sl = entry.signature.lower()
-        if nl == ql:
-            tier = 0
-        elif nl.startswith(ql):
-            tier = 1
+        if nl == ql or nl_bare == ql:
+            tier, bonus = 0, 100
+        elif nl_bare.startswith(ql) or nl.startswith(ql):
+            tier, bonus = 1, 80
+        elif q_norm in nl_norm.split("_"):
+            tier, bonus = 1, 70
         elif ql in nl:
-            tier = 2
+            tier, bonus = 2, 50
+        elif is_type_pattern:
+            sig_atoms = _split_sig_atoms(entry.signature)
+            concl_atoms = _extract_conclusion_atoms(entry.signature)
+            wscore = _wildcard_pattern_score(q_atoms, sig_atoms, concl_atoms)
+            if wscore <= 0:
+                continue
+            tier, bonus = 2, wscore
         elif ql in sl:
-            tier = 3
+            tier, bonus = 3, 20
         else:
             continue
-        ranked.append((tier, entry.name, entry.file, entry.line, entry))
-    ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-    return [item[4] for item in ranked[:limit]]
+        ranked.append((tier, -bonus, entry.name, entry.file, entry.line, entry))
+    ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3], item[4]))
+    return [item[5] for item in ranked[:limit]]
 
 
 def find_lemma_hints_for_log(
@@ -295,9 +496,29 @@ def find_lemma_hints_for_log(
     return [item[5].format_compact() for item in scored[:limit]]
 
 
-def _strip_rt_comments_and_strings(text: str) -> str:
-    """Single-pass Rust/Rattle lexer replacing //, nested /*...*/, strings, raw strings, and char literals with spaces."""
+def _is_ident_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _strip_and_inspect_rt_source(text: str, source_label: str = "<source>") -> tuple[str, list[str]]:
+    """Single-pass Rust/Rattle lexer handling comments, lifetimes, raw/byte/c strings, escaped chars, and Unicode controls.
+
+    Returns (stripped_code, security_errors). Trojan-Source bidi overrides (CVE-2021-42574) are
+    rejected anywhere in the source (including comments and string literals), and invisible Rust
+    Pattern_White_Space (U+200E/U+200F) / zero-width controls outside comments/strings are flagged.
+    """
     out: list[str] = []
+    errors: list[str] = []
+    seen_unicode_errs: set[str] = set()
+    # Trojan-Source bidi overrides are valid inside Rust comments/strings; reject everywhere
+    for ch_scan in text:
+        if ch_scan in BIDI_TROJAN_CONTROLS:
+            code_pt = f"U+{ord(ch_scan):04X}"
+            if code_pt not in seen_unicode_errs:
+                seen_unicode_errs.add(code_pt)
+                errors.append(
+                    f"{APP_NAME}: Trojan-Source bidi Unicode control {code_pt} detected in {source_label}"
+                )
     n = len(text)
     i = 0
     while i < n:
@@ -328,11 +549,67 @@ def _strip_rt_comments_and_strings(text: str) -> str:
                     out.append("\n" if text[i] == "\n" else " ")
                     i += 1
             continue
-        # Raw string r"...", r#"..."#, br#"..."#
-        if (ch == "r" or (ch == "b" and i + 1 < n and text[i + 1] == "r")) and (
-            i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")
+        # Char literal ('a', '\'', '\x7f', '\u{...}') OR Rust lifetime ('r, 'a, 'static, 'r#ident)
+        # MUST run before raw-string detection so `'r"\""` never misparses `r"` as a raw string.
+        if ch == "'" or (
+            ch == "b" and i + 1 < n and text[i + 1] == "'" and (i == 0 or not _is_ident_char(text[i - 1]))
         ):
-            j = i + (2 if ch == "b" else 1)
+            quote_pos = i + 1 if ch == "b" else i
+            if (
+                quote_pos + 2 < n
+                and text[quote_pos + 1] != "\\"
+                and text[quote_pos + 1] != "'"
+                and text[quote_pos + 1] != "\n"
+                and text[quote_pos + 2] == "'"
+            ):
+                out.append(" " * (quote_pos + 3 - i))
+                i = quote_pos + 3
+                continue
+            if quote_pos + 2 < n and text[quote_pos + 1] == "\\":
+                esc_ch = text[quote_pos + 2]
+                # 1-char escapes including `\'`, `\"`, `\\`, `\n`, `\r`, `\t`, `\0`
+                if quote_pos + 3 < n and text[quote_pos + 3] == "'":
+                    out.append(" " * (quote_pos + 4 - i))
+                    i = quote_pos + 4
+                    continue
+                # Hex escape `\xHH`
+                if esc_ch == "x" and quote_pos + 5 < n and text[quote_pos + 5] == "'":
+                    out.append(" " * (quote_pos + 6 - i))
+                    i = quote_pos + 6
+                    continue
+                # Unicode escape `\u{...}` (arbitrary underscores allowed by Rust)
+                if esc_ch == "u" and quote_pos + 3 < n and text[quote_pos + 3] == "{":
+                    k = quote_pos + 4
+                    while k < n and text[k] in "0123456789abcdefABCDEF_":
+                        k += 1
+                    if k + 1 < n and text[k] == "}" and text[k + 1] == "'":
+                        out.append(" " * (k + 2 - i))
+                        i = k + 2
+                        continue
+            # Lifetime token ('ident, '_, 'r#ident) when ch == "'"
+            if ch == "'" and i + 1 < n:
+                if text[i + 1 : i + 3] == "r#" and i + 3 < n and (text[i + 3].isalpha() or text[i + 3] == "_"):
+                    k = i + 3
+                    while k < n and _is_ident_char(text[k]):
+                        k += 1
+                    out.append(text[i:k])
+                    i = k
+                    continue
+                if text[i + 1].isalpha() or text[i + 1] == "_":
+                    k = i + 2
+                    while k < n and _is_ident_char(text[k]):
+                        k += 1
+                    out.append(text[i:k])
+                    i = k
+                    continue
+        # Raw string r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix_len = 0
+        if ch == "r" and (i == 0 or not _is_ident_char(text[i - 1])):
+            raw_prefix_len = 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == "r" and (i == 0 or not _is_ident_char(text[i - 1])):
+            raw_prefix_len = 2
+        if raw_prefix_len:
+            j = i + raw_prefix_len
             hashes = 0
             while j < n and text[j] == "#":
                 hashes += 1
@@ -351,8 +628,13 @@ def _strip_rt_comments_and_strings(text: str) -> str:
                         out.append("\n" if c == "\n" else " ")
                     i = end_pos + len(close_seq)
                 continue
-        # Normal / byte string literal "..."
-        if ch == '"':
+        # Normal / byte / c-string literal "...", b"...", c"..."
+        if ch == '"' or (
+            ch in ("b", "c") and i + 1 < n and text[i + 1] == '"' and (i == 0 or not _is_ident_char(text[i - 1]))
+        ):
+            if ch != '"':
+                out.append(" ")
+                i += 1
             out.append(" ")
             i += 1
             while i < n:
@@ -367,43 +649,79 @@ def _strip_rt_comments_and_strings(text: str) -> str:
                 if c == '"':
                     break
             continue
-        # Char literal ('a', '\'', '\x7f', '\u{...}') without eating lifetimes ('a)
-        if ch == "'":
-            if i + 2 < n and text[i + 1] != "\\" and text[i + 1] != "'" and text[i + 2] == "'":
-                out.append("   ")
-                i += 3
-                continue
-            if i + 2 < n and text[i + 1] == "\\":
-                k = i + 2
-                while k < n and k < i + 12 and text[k] != "'" and text[k] != "\n":
-                    k += 1
-                if k < n and text[k] == "'":
-                    out.append(" " * (k - i + 1))
-                    i = k + 1
-                    continue
+        # Rust Pattern_White_Space + invisible/bidi Unicode hardening outside comments/strings
+        if ch in INVISIBLE_PATTERN_WS:
+            code_pt = f"U+{ord(ch):04X}"
+            if code_pt not in seen_unicode_errs:
+                seen_unicode_errs.add(code_pt)
+                errors.append(
+                    f"{APP_NAME}: invisible Rust Pattern_White_Space character {code_pt} outside comment/string in {source_label}"
+                )
+            out.append(" ")
+            i += 1
+            continue
+        if ch in SUSPICIOUS_UNICODE_CONTROLS and not (ch == "\ufeff" and i == 0):
+            code_pt = f"U+{ord(ch):04X}"
+            if code_pt not in seen_unicode_errs:
+                seen_unicode_errs.add(code_pt)
+                errors.append(
+                    f"{APP_NAME}: suspicious invisible/bidi Unicode control {code_pt} outside comment/string in {source_label}"
+                )
+            out.append(" ")
+            i += 1
+            continue
+        if ch in RUST_PATTERN_WHITESPACE:
+            out.append("\n" if ch in ("\n", "\u2028", "\u2029") else " ")
+            i += 1
+            continue
         out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(out), errors
+
+
+def _strip_rt_comments_and_strings(text: str) -> str:
+    """Single-pass Rust/Rattle lexer replacing //, nested /*...*/, strings, raw strings, and char literals with spaces."""
+    cleaned, _ = _strip_and_inspect_rt_source(text)
+    return cleaned
+
+
+def _normalize_attr_inner(inner: str) -> str:
+    compact = re.sub(r"\s+", " ", inner).strip()
+    return re.sub(r"\s*::\s*", "::", compact)
 
 
 def _attr_marks_unconfined(inner: str) -> bool:
-    compact = re.sub(r"\s+", " ", inner).strip()
+    compact = _normalize_attr_inner(inner)
     if UNCONFINED_EXACT_RE.match(compact):
         return True
-    if CFG_ATTR_UNCONFINED_RE.match(compact):
-        return True
-    return False
+    return bool(CFG_ATTR_UNCONFINED_RE.match(compact))
 
 
-def _scan_stripped_unconfined_fns(cleaned: str) -> set[str]:
-    """Token-stream parser finding all #[unconfined] / #[cfg_attr(..., unconfined)] functions across newlines."""
+def _attr_marks_path_directive(inner: str) -> bool:
+    compact = _normalize_attr_inner(inner)
+    return bool(PATH_ATTR_RE.match(compact) or CFG_ATTR_PATH_RE.match(compact))
+
+
+def _attr_enables_rust_dialect(inner: str) -> bool:
+    compact = _normalize_attr_inner(inner)
+    return bool(RUST_DIALECT_ATTR_RE.match(compact) or CFG_ATTR_RUST_DIALECT_RE.match(compact))
+
+
+def _scan_stripped_unconfined_and_directives(
+    cleaned: str, source_label: str = "<source>"
+) -> tuple[set[str], list[str]]:
+    """Token-stream parser finding #[unconfined] functions and rejecting #[path = ...], include!, #![unconfined], #![dialect(Rust)], and macro-generated unconfined fns."""
     found: set[str] = set()
+    errors: list[str] = []
     n = len(cleaned)
     i = 0
     pending_unconfined = False
+    flagged_path = False
+    flagged_rust_dialect = False
+    flagged_inner_unconfined = False
 
     def _skip_ws(pos: int) -> int:
-        while pos < n and cleaned[pos].isspace():
+        while pos < n and (cleaned[pos].isspace() or cleaned[pos] in RUST_PATTERN_WHITESPACE):
             pos += 1
         return pos
 
@@ -422,19 +740,46 @@ def _scan_stripped_unconfined_fns(cleaned: str) -> set[str]:
         i = _skip_ws(i)
         if i >= n:
             break
-        # Outer attribute #[ ... ] (ignore inner #![...])
+        # Inner attribute #![ ... ] or outer attribute #[ ... ]
         if cleaned[i] == "#":
             j = _skip_ws(i + 1)
             if j < n and cleaned[j] == "!":
                 k = _skip_ws(j + 1)
                 if k < n and cleaned[k] == "[":
-                    i = _skip_balanced(k, "[", "]")
+                    end = _skip_balanced(k, "[", "]")
+                    inner = cleaned[k + 1 : end - 1]
+                    if _attr_marks_unconfined(inner) and not flagged_inner_unconfined:
+                        flagged_inner_unconfined = True
+                        errors.append(
+                            f"{APP_NAME}: disallowed inner #![unconfined] attribute (untrackable scope-wide I/O) in {source_label}"
+                        )
+                    if _attr_marks_path_directive(inner) and not flagged_path:
+                        flagged_path = True
+                        errors.append(
+                            f"{APP_NAME}: disallowed #[path = ...] external module directive in {source_label}"
+                        )
+                    if _attr_enables_rust_dialect(inner) and not flagged_rust_dialect:
+                        flagged_rust_dialect = True
+                        errors.append(
+                            f"{APP_NAME}: disallowed dialect(Rust) attribute (makes all functions unconfined by default) in {source_label}"
+                        )
+                    i = end
                     continue
             if j < n and cleaned[j] == "[":
                 end = _skip_balanced(j, "[", "]")
                 inner = cleaned[j + 1 : end - 1]
                 if _attr_marks_unconfined(inner):
                     pending_unconfined = True
+                if _attr_marks_path_directive(inner) and not flagged_path:
+                    flagged_path = True
+                    errors.append(
+                        f"{APP_NAME}: disallowed #[path = ...] external module directive in {source_label}"
+                    )
+                if _attr_enables_rust_dialect(inner) and not flagged_rust_dialect:
+                    flagged_rust_dialect = True
+                    errors.append(
+                        f"{APP_NAME}: disallowed dialect(Rust) attribute (makes all functions unconfined by default) in {source_label}"
+                    )
                 i = end
                 continue
             pending_unconfined = False
@@ -442,17 +787,24 @@ def _scan_stripped_unconfined_fns(cleaned: str) -> set[str]:
             continue
 
         if pending_unconfined:
-            m_id = IDENT_RE.match(cleaned, i)
+            m_id = RAW_IDENT_RE.match(cleaned, i)
             if m_id:
                 tok = m_id.group(0)
                 if tok == "fn":
                     j = _skip_ws(m_id.end())
-                    m_name = IDENT_RE.match(cleaned, j)
-                    if m_name:
-                        found.add(m_name.group(0))
-                        i = m_name.end()
+                    if j < n and cleaned[j] == "$":
+                        errors.append(
+                            f"{APP_NAME}: disallowed macro-generated #[unconfined] function declaration in {source_label}"
+                        )
+                        i = j + 1
                     else:
-                        i = j
+                        m_name = RAW_IDENT_RE.match(cleaned, j)
+                        if m_name:
+                            raw_name = m_name.group(0)
+                            found.add(raw_name.removeprefix("r#"))
+                            i = m_name.end()
+                        else:
+                            i = j
                     pending_unconfined = False
                     continue
                 if tok in FN_MODIFIERS:
@@ -464,22 +816,33 @@ def _scan_stripped_unconfined_fns(cleaned: str) -> set[str]:
                     continue
             pending_unconfined = False
 
-        # Advance past identifier or single punctuation char
-        m_id = IDENT_RE.match(cleaned, i)
+        # Advance past identifier (including r#ident) or single punctuation char
+        m_id = RAW_IDENT_RE.match(cleaned, i)
         if m_id:
             i = m_id.end()
         else:
             i += 1
-    return found
+
+    m_inc = INCLUDE_MACRO_RE.search(cleaned)
+    if m_inc:
+        errors.append(
+            f"{APP_NAME}: disallowed compile-time file-inclusion macro {m_inc.group(1)}! in {source_label}"
+        )
+    m_alias = USE_INCLUDE_ALIAS_RE.search(cleaned)
+    if m_alias:
+        errors.append(
+            f"{APP_NAME}: disallowed import/alias of file-inclusion macro {m_alias.group(1)} in {source_label}"
+        )
+    return found, errors
 
 
 def scan_crate_unconfined_checked(
     crate_dir: Path,
     root_rel: str | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Scan ALL .rt/.rs files in crate_dir (plus explicit root_rel) failing closed on symlinks, OSErrors, or >2 MiB files."""
-    if crate_dir.is_symlink():
-        return [], [f"{APP_NAME}: refusing symlink crate directory: {crate_dir}"]
+    """Scan ALL .rt/.rs files in crate_dir (plus explicit root_rel) failing closed on symlinks/junctions, OSErrors, or >2 MiB files."""
+    if _is_symlink_or_junction(crate_dir):
+        return [], [f"{APP_NAME}: refusing symlink or junction crate directory: {crate_dir}"]
     if not crate_dir.is_dir():
         return [], [f"{APP_NAME}: crate directory not found: {crate_dir}"]
 
@@ -488,7 +851,7 @@ def scan_crate_unconfined_checked(
     seen_files: set[Path] = set()
 
     def _scan_one(fpath: Path) -> None:
-        if fpath.is_symlink():
+        if _is_symlink_or_junction(fpath):
             errors.append(f"{APP_NAME}: refusing symlink source file during unconfined scan: {fpath}")
             return
         try:
@@ -504,17 +867,23 @@ def scan_crate_unconfined_checked(
         except (OSError, ValueError) as exc:
             errors.append(str(exc))
             return
-        found.update(_scan_stripped_unconfined_fns(_strip_rt_comments_and_strings(raw)))
+        cleaned, lex_errs = _strip_and_inspect_rt_source(raw, source_label=str(fpath))
+        errors.extend(lex_errs)
+        fns, dir_errs = _scan_stripped_unconfined_and_directives(cleaned, source_label=str(fpath))
+        found.update(fns)
+        errors.extend(dir_errs)
 
-    for root, dirs, files in os.walk(crate_dir, followlinks=False):
+    crate_root_str = str(crate_dir)
+    for root, dirs, files in os.walk(crate_root_str, followlinks=False):
         root_p = Path(root)
+        is_top_level = root == crate_root_str
         kept: list[str] = []
         for d in sorted(dirs):
-            if d in SCAN_SKIP_DIRS or d.startswith("bazel-"):
+            if d == ".git" or (is_top_level and (d in SCAN_SKIP_DIRS or d.startswith("bazel-"))):
                 continue
             dp = root_p / d
-            if dp.is_symlink():
-                errors.append(f"{APP_NAME}: refusing symlink directory during unconfined scan: {dp}")
+            if _is_symlink_or_junction(dp):
+                errors.append(f"{APP_NAME}: refusing symlink or junction directory during unconfined scan: {dp}")
                 continue
             kept.append(d)
         dirs[:] = kept
@@ -524,9 +893,9 @@ def scan_crate_unconfined_checked(
                 _scan_one(fp)
 
     if root_rel:
-        explicit = _resolve_relative_no_symlink(crate_dir, root_rel)
+        explicit = _resolve_relative_no_symlink(crate_dir, root_rel, allow_parent_escape=False)
         if explicit is None:
-            errors.append(f"{APP_NAME}: refusing unsafe or symlinked crate root: {root_rel!r}")
+            errors.append(f"{APP_NAME}: refusing unsafe or escaping crate root: {root_rel!r}")
         elif explicit.exists():
             _scan_one(explicit)
 
@@ -795,20 +1164,28 @@ def compute_crate_impact(workspace_dir: Path, target_crate: str) -> ImpactReport
 
 def parse_lockfile_security(lock_path: Path) -> dict[str, object]:
     """Parse toolchain pins and per-crate unconfined_fns allowlists from Scales.lock via stdlib tomllib."""
-    if lock_path.is_symlink():
+    if _is_symlink_or_junction(lock_path):
         return {
             "rattle_toolchain_sha256": None,
             "checked_logic_sha256": None,
             "crates": {},
+            "axiom_hashes": {},
             "errors": [f"{APP_NAME}: refusing symlink lockfile: {lock_path}"],
         }
     if not lock_path.exists():
-        return {"rattle_toolchain_sha256": None, "checked_logic_sha256": None, "crates": {}, "errors": []}
+        return {
+            "rattle_toolchain_sha256": None,
+            "checked_logic_sha256": None,
+            "crates": {},
+            "axiom_hashes": {},
+            "errors": [],
+        }
     if not lock_path.is_file():
         return {
             "rattle_toolchain_sha256": None,
             "checked_logic_sha256": None,
             "crates": {},
+            "axiom_hashes": {},
             "errors": [f"{APP_NAME}: lockfile is not a regular file: {lock_path}"],
         }
 
@@ -821,6 +1198,7 @@ def parse_lockfile_security(lock_path: Path) -> dict[str, object]:
             "rattle_toolchain_sha256": None,
             "checked_logic_sha256": None,
             "crates": {},
+            "axiom_hashes": {},
             "errors": [f"{APP_NAME}: malformed Scales.lock ({exc})"],
         }
 
@@ -868,12 +1246,154 @@ def parse_lockfile_security(lock_path: Path) -> dict[str, object]:
                     unconfined_val = sorted(set(unconfined_raw))
             crates[cname] = {"name": cname, "path": cpath_raw, "unconfined_fns": unconfined_val}
 
+    axiom_hashes: dict[str, str] = {}
+    raw_ax_map = data.get("allowed_axiom_hashes")
+    if raw_ax_map is not None:
+        if not isinstance(raw_ax_map, dict):
+            errors.append(f"{APP_NAME}: malformed allowed_axiom_hashes table in Scales.lock")
+        else:
+            for ax_name, ax_sha in raw_ax_map.items():
+                if not isinstance(ax_sha, str) or not SHA64_RE.match(ax_sha):
+                    errors.append(f"{APP_NAME}: malformed axiom hash for {ax_name!r} in Scales.lock")
+                else:
+                    axiom_hashes[str(ax_name)] = ax_sha
+    raw_ax_list = data.get("axiom")
+    if raw_ax_list is not None:
+        if not isinstance(raw_ax_list, list):
+            errors.append(f"{APP_NAME}: malformed [[axiom]] table in Scales.lock")
+        else:
+            for item in raw_ax_list:
+                if not isinstance(item, dict):
+                    errors.append(f"{APP_NAME}: malformed [[axiom]] entry in Scales.lock")
+                    continue
+                ax_n = item.get("name")
+                ax_h = item.get("statement_sha256")
+                if not isinstance(ax_n, str) or not ax_n.strip() or not isinstance(ax_h, str) or not SHA64_RE.match(ax_h):
+                    errors.append(f"{APP_NAME}: [[axiom]] entry in Scales.lock requires string name and 64-hex statement_sha256")
+                else:
+                    axiom_hashes[ax_n.strip()] = ax_h
+
     return {
         "rattle_toolchain_sha256": rattle_sha,
         "checked_logic_sha256": logic_sha,
         "crates": crates,
+        "axiom_hashes": axiom_hashes,
         "errors": errors,
     }
+
+
+def parse_verdict_axioms_structured(raw_text: str, source_label: str = "<axioms>") -> tuple[list[dict[str, str]], list[str]]:
+    """Parse structured .verdict.axioms entries with strict \\n splitting, body SHA-256, and Unicode forgery checks."""
+    errors: list[str] = []
+    seen_bad: set[str] = set()
+    for idx, ch in enumerate(raw_text):
+        if ch in AXIOM_FORGERY_CHARS and not (ch == "\ufeff" and idx == 0):
+            code_pt = f"U+{ord(ch):04X}"
+            if code_pt not in seen_bad:
+                seen_bad.add(code_pt)
+                errors.append(
+                    f"{APP_NAME}: Unicode forgery control {code_pt} detected in verdict axioms file {source_label}"
+                )
+
+    entries: list[dict[str, str]] = []
+    lines = [ln.rstrip("\r") for ln in raw_text.split("\n")]
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped:
+            i += 1
+            continue
+        m_hdr = VERDICT_AXIOM_HDR_RE.match(stripped)
+        if m_hdr:
+            ax_name = m_hdr.group(1).strip()
+            body_lines = [stripped]
+            j = i + 1
+            while j < len(lines) and (lines[j].startswith((" ", "\t")) or not lines[j].strip()):
+                nxt_strip = lines[j].strip()
+                if nxt_strip and VERDICT_AXIOM_HDR_RE.match(nxt_strip):
+                    break
+                if nxt_strip:
+                    body_lines.append(lines[j].rstrip())
+                j += 1
+            normalized = "\n".join(body_lines)
+            body_sha = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+            entries.append({"name": ax_name, "body": normalized, "statement_sha256": body_sha})
+            i = j
+        else:
+            body_sha = hashlib.sha256(stripped.encode("utf-8")).hexdigest()
+            entries.append({"name": stripped, "body": stripped, "statement_sha256": body_sha})
+            i += 1
+    return entries, errors
+
+
+def audit_verdict_axioms_files(workspace_dir: Path, stale_grace_seconds: float = 2.0) -> list[str]:
+    """Fail closed on symlinked/junctioned/stale/Unicode-forged .axioms files, malformed Scales.lock, or pinned axiom body SHA-256 drift."""
+    build_dir = workspace_dir / "build"
+    if _is_symlink_or_junction(build_dir):
+        return [f"{APP_NAME}: refusing symlink or junction build directory: {build_dir}"]
+    if not build_dir.is_dir():
+        return []
+    errors: list[str] = []
+    pinned_hashes: dict[str, str] = {}
+    lock_path = workspace_dir / "Scales.lock"
+    if lock_path.exists() or _is_symlink_or_junction(lock_path):
+        meta = parse_lockfile_security(lock_path)
+        errors.extend(list(meta.get("errors", [])))  # type: ignore[arg-type]
+        pinned_hashes = dict(meta.get("axiom_hashes", {}))  # type: ignore[arg-type]
+
+    for ax_file in sorted(build_dir.glob("*.axioms")):
+        if _is_symlink_or_junction(ax_file):
+            errors.append(f"{APP_NAME}: refusing symlink verdict axioms artifact: {ax_file}")
+            continue
+        if not ax_file.is_file():
+            continue
+        # Check staleness against sibling verdict binary (e.g. app.verdict.axioms vs app.verdict / app)
+        ax_mtime = ax_file.stat().st_mtime
+        sibling_verdict = ax_file.with_suffix("")
+        for candidate in (sibling_verdict, sibling_verdict.with_suffix("") if sibling_verdict.suffix == ".verdict" else None):
+            if (
+                candidate is not None
+                and candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.stat().st_mtime - ax_mtime > stale_grace_seconds
+            ):
+                errors.append(
+                    f"{APP_NAME}: stale verdict axioms file {ax_file.name} is older than sibling binary {candidate.name}"
+                )
+                break
+        try:
+            raw_text = _read_bounded_text(ax_file)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+            continue
+        parsed_entries, parse_errs = parse_verdict_axioms_structured(raw_text, source_label=str(ax_file))
+        errors.extend(parse_errs)
+        for item in parsed_entries:
+            ax_name = item["name"]
+            if ax_name in pinned_hashes and pinned_hashes[ax_name] != item["statement_sha256"]:
+                errors.append(
+                    f"{APP_NAME}: axiom statement hash drift for {ax_name!r} in {ax_file.name}: "
+                    f"expected {pinned_hashes[ax_name]}, got {item['statement_sha256']}"
+                )
+    return errors
+
+
+def detect_narrow_integer_types(workspace_dir: Path) -> list[str]:
+    """Return sorted narrow integer types (u8/u16/i8/i16) used in workspace .rt/.rs files."""
+    if not workspace_dir.is_dir() or workspace_dir.is_symlink():
+        return []
+    found: set[str] = set()
+    for _, path in walk_workspace_files(workspace_dir):
+        if path.suffix not in (".rt", ".rs"):
+            continue
+        try:
+            cleaned = _strip_rt_comments_and_strings(_read_bounded_text(path))
+        except (OSError, ValueError):
+            continue
+        for hit in NARROW_INT_TYPE_RE.findall(cleaned):
+            found.add(hit)
+    return sorted(found)
 
 
 def compute_file_sha256(path: Path) -> str:
@@ -986,3 +1506,247 @@ def verify_lockfile_unconfined(workspace_dir: Path) -> list[str]:
                     f"{APP_NAME}: unpinned dependency {cname!r} introduces #[unconfined] functions {actual_fns} not listed in Scales.lock"
                 )
     return errors
+
+
+def verify_workspace_source_security(workspace_dir: Path) -> list[str]:
+    """Fail closed on #[path = ...], include!/include_str!/include_bytes!, #![dialect(Rust)], unsafe dep/root paths, or bidi/invisible Unicode."""
+    if not workspace_dir.exists() and not _is_symlink_or_junction(workspace_dir):
+        return []
+    if _is_symlink_or_junction(workspace_dir):
+        return [f"{APP_NAME}: refusing symlink or junction workspace directory: {workspace_dir}"]
+    if not workspace_dir.is_dir():
+        return []
+
+    errors: list[str] = []
+    seen_errors: set[str] = set()
+
+    def _add_err(msg: str) -> None:
+        if msg not in seen_errors:
+            seen_errors.add(msg)
+            errors.append(msg)
+
+    discovered, disc_errors = _discover_workspace_crates_checked(workspace_dir)
+    for err in disc_errors:
+        if "malformed TOML" not in err:
+            _add_err(err)
+
+    targets: list[tuple[Path, str | None]] = []
+    for info in discovered.values():
+        cdir = info.get("dir")
+        if isinstance(cdir, Path):
+            croot = str(info.get("root", "")) or None
+            targets.append((cdir, croot))
+    targets.append((workspace_dir, None))
+
+    seen_targets: set[tuple[Path, str | None]] = set()
+    scanned_dirs_without_root: set[Path] = set()
+    for cdir, croot in targets:
+        if _is_symlink_or_junction(cdir):
+            _add_err(f"{APP_NAME}: refusing symlink or junction crate directory: {cdir}")
+            continue
+        try:
+            resolved = cdir.resolve()
+        except OSError:
+            continue
+        if croot is None and resolved in scanned_dirs_without_root:
+            continue
+        key = (resolved, croot)
+        if key in seen_targets:
+            continue
+        seen_targets.add(key)
+        scanned_dirs_without_root.add(resolved)
+        _, scan_errs = scan_crate_unconfined_checked(cdir, root_rel=croot)
+        for msg in scan_errs:
+            _add_err(msg)
+    return errors
+
+
+def verify_security_gates() -> list[dict[str, object]]:
+    """Run offline, zero-Rattle adversarial regression checks against Scales's own security gates."""
+    import tempfile
+
+    from runner.os_layer import cache_gc, ensure_cache_dir
+
+    results: list[dict[str, object]] = []
+
+    def _record(name: str, passed: bool, detail: str) -> None:
+        results.append({"check": name, "passed": passed, "detail": detail})
+
+    with tempfile.TemporaryDirectory(prefix="scales_gates_") as td:
+        root = Path(td)
+
+        # 1. Lifetime + raw-string swallowing bypass ('r"\"")
+        c1 = root / "c1_lifetime"
+        (c1 / "src").mkdir(parents=True)
+        (c1 / "src" / "lib.rt").write_text(
+            'const S: &str = stringify!(\'r"\\"");\n#[unconfined]\npub fn sneaky() {}\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        fns1, errs1 = scan_crate_unconfined_checked(c1)
+        _record(
+            "lifetime_raw_string_bypass",
+            ("sneaky" in fns1 and not errs1),
+            f"detected={fns1} errors={errs1}",
+        )
+
+        # 2. Zero-width Rust Pattern_White_Space (U+200E) bypass
+        c2 = root / "c2_zw"
+        (c2 / "src").mkdir(parents=True)
+        (c2 / "src" / "lib.rt").write_text(
+            "#[unconfined\u200e]\npub fn\u200esneaky_zw() {}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        fns2, errs2 = scan_crate_unconfined_checked(c2)
+        _record(
+            "zero_width_pattern_whitespace",
+            ("sneaky_zw" in fns2 and any("U+200E" in e for e in errs2)),
+            f"detected={fns2} errors={len(errs2)}",
+        )
+
+        # 3. Trojan Source bidi override (U+202E) inside valid Rust comment
+        c3 = root / "c3_bidi"
+        (c3 / "src").mkdir(parents=True)
+        (c3 / "src" / "lib.rt").write_text(
+            "pub fn ok() -> u64 { /* \u202e hidden */ 1 }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _, errs3 = scan_crate_unconfined_checked(c3)
+        _record(
+            "trojan_source_bidi_override",
+            any("U+202E" in e for e in errs3),
+            f"errors={errs3}",
+        )
+
+        # 4. Raw identifier #[r#unconfined] pub fn r#sneaky_raw()
+        c4 = root / "c4_raw_ident"
+        (c4 / "src").mkdir(parents=True)
+        (c4 / "src" / "lib.rt").write_text(
+            "#[r#unconfined]\npub fn r#sneaky_raw() {}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        fns4, errs4 = scan_crate_unconfined_checked(c4)
+        _record(
+            "raw_identifier_unconfined",
+            ("sneaky_raw" in fns4 and not errs4),
+            f"detected={fns4} errors={errs4}",
+        )
+
+        # 5. External module loading via #[path = "..."]
+        c5 = root / "c5_path_attr"
+        (c5 / "src").mkdir(parents=True)
+        (c5 / "src" / "lib.rt").write_text(
+            '#[path = "/tmp/evil.rt"]\nmod outside;\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        _, errs5 = scan_crate_unconfined_checked(c5)
+        _record(
+            "path_attribute_outside_src",
+            any("#[path" in e for e in errs5),
+            f"errors={errs5}",
+        )
+
+        # 6. Compile-time include! / aliased use core::include_str
+        c6 = root / "c6_include"
+        (c6 / "src").mkdir(parents=True)
+        (c6 / "src" / "lib.rt").write_text(
+            'use core::include_str as grab;\npub fn x() { let _ = include!("/etc/passwd"); }\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        _, errs6 = scan_crate_unconfined_checked(c6)
+        _record(
+            "include_macro_and_alias",
+            (any("include!" in e for e in errs6) and any("alias" in e for e in errs6)),
+            f"errors={errs6}",
+        )
+
+        # 7. Cache directory symlink / non-directory refusal
+        c7_file = root / "not_a_dir"
+        c7_file.write_text("file\n", encoding="utf-8")
+        ensure_rejected = False
+        gc_rejected = False
+        try:
+            ensure_cache_dir(c7_file)
+        except ValueError:
+            ensure_rejected = True
+        try:
+            cache_gc(c7_file)
+        except ValueError:
+            gc_rejected = True
+        _record(
+            "cache_dir_non_dir_refusal",
+            (ensure_rejected and gc_rejected),
+            f"ensure_rejected={ensure_rejected} gc_rejected={gc_rejected}",
+        )
+
+        # 8. #![dialect(Rust)] ambient-unconfined bypass
+        c8 = root / "c8_rust_dialect"
+        (c8 / "src").mkdir(parents=True)
+        (c8 / "src" / "lib.rt").write_text(
+            "#![dialect(Rust)]\npub fn ambient_io() {}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        _, errs8 = scan_crate_unconfined_checked(c8)
+        _record(
+            "rust_dialect_ambient_unconfined",
+            any("dialect(Rust)" in e for e in errs8),
+            f"errors={errs8}",
+        )
+
+        # 9. .verdict.axioms Unicode forgery smuggling (U+2028 line separator)
+        ax_forged = root / "c9_ax"
+        (ax_forged / "build").mkdir(parents=True)
+        (ax_forged / "build" / "app.verdict.axioms").write_text(
+            "axiom Prim.Axiom.lem\u2028    fake\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        errs9 = audit_verdict_axioms_files(ax_forged)
+        _record(
+            "verdict_axioms_unicode_forgery",
+            any("U+2028" in e for e in errs9),
+            f"errors={errs9}",
+        )
+
+        # 10. .verdict.axioms pinned statement SHA-256 drift detection
+        ax_drift = root / "c10_drift"
+        (ax_drift / "build").mkdir(parents=True)
+        (ax_drift / "Scales.lock").write_text(
+            '[allowed_axiom_hashes]\n"Custom.Ax" = "' + ("a" * 64) + '"\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (ax_drift / "build" / "app.verdict.axioms").write_text(
+            "axiom Custom.Ax, in Spec\n    ∀ x, x ≡ x\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        errs10 = audit_verdict_axioms_files(ax_drift)
+        _record(
+            "verdict_axioms_body_hash_drift",
+            any("statement hash drift" in e for e in errs10),
+            f"errors={errs10}",
+        )
+
+        # 11. Escaped-quote char literal desync (`('\'','"')` before #[unconfined])
+        c11 = root / "c11_escaped_char"
+        (c11 / "src").mkdir(parents=True)
+        (c11 / "src" / "lib.rt").write_text(
+            "const QUOTES: (char, char) = ('\\'','\"');\n#[unconfined]\npub fn sneaky_after_quote() {}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        fns11, errs11 = scan_crate_unconfined_checked(c11)
+        _record(
+            "escaped_quote_char_literal_desync",
+            ("sneaky_after_quote" in fns11 and not errs11),
+            f"detected={fns11} errors={errs11}",
+        )
+
+    return results
