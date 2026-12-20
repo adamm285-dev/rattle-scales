@@ -34,6 +34,8 @@ _OBLIGATION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^(.+?)-requires-clause-(.+)$"), "callee `{0}` precondition (`requires`) clause `{1}` not established"),
 )
 CRLF_ERR_RE = re.compile(r"U\+000D|unexpected\s+['\"]?\\r['\"]?|carriage return", re.IGNORECASE)
+HOLES_PRESENT_RE = re.compile(r"\b[1-9]\d*\s+with\s+holes\b", re.IGNORECASE)
+EPHEMERAL_TMP_RE = re.compile(r"(?:/tmp/scales_[A-Za-z0-9_]+|[A-Za-z]:\\Users\\[^\\]+\\AppData\\Local\\Temp\\scales_[A-Za-z0-9_]+)")
 
 
 def decode_obligation_label(goal_entry: str) -> str | None:
@@ -162,9 +164,11 @@ def distill_antt_log(
         errors.append(f"prover exited with non-zero status {exit_code}")
     if not raw_log.strip():
         errors.append("empty prover log (refusing fail-open PASS)")
+    if HOLES_PRESENT_RE.search(raw_log):
+        errors.append("prover summary reports unresolved proof holes (refusing fail-open PASS)")
 
     for line in raw_log.split("\n"):
-        clean_line = line.rstrip("\r")
+        clean_line = EPHEMERAL_TMP_RE.sub("<work>", line.rstrip("\r"))
         if m := ERROR_RE.match(clean_line.strip()):
             errors.append(m.group(1).strip())
         if m := GOAL_RE.match(clean_line):

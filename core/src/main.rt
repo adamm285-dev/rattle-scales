@@ -183,7 +183,10 @@ fn parse_toml_section(line: &[u8]) -> u64 {
     {
         return 2;
     }
-    if scales_core::bytes_eq(line, b"[proofs]") || scales_core::bytes_eq(line, b"[verification]") {
+    if scales_core::bytes_eq(line, b"[proofs]")
+        || scales_core::bytes_eq(line, b"[verification]")
+        || scales_core::bytes_eq(line, b"[soundness]")
+    {
         return 3;
     }
     if scales_core::bytes_eq(line, b"[audit]") {
@@ -192,7 +195,11 @@ fn parse_toml_section(line: &[u8]) -> u64 {
     if scales_core::bytes_eq(line, b"[[crate]]") {
         return 5;
     }
-    if scales_core::bytes_eq(line, b"[build]") || scales_core::bytes_eq(line, b"[workspace]") {
+    if scales_core::bytes_eq(line, b"[build]")
+        || scales_core::bytes_eq(line, b"[workspace]")
+        || scales_core::bytes_eq(line, b"[policy]")
+        || scales_core::bytes_eq(line, b"[toolchain]")
+    {
         return 6;
     }
     0

@@ -15,7 +15,7 @@ from runner.workspace_intel import (
     _strip_and_inspect_rt_source,
 )
 from sdcs_ext.gate_d import distill_antt_log
-from sdcs_ext.mutate import run_mutation_audit
+from sdcs_ext.mutate import format_mutation_pr_table, run_mutation_audit
 from sdcs_ext.red_audit import (
     build_cold_audit_packet,
     format_cold_audit_markdown,
@@ -300,9 +300,7 @@ def _is_homoglyph_token(tok: str) -> bool:
     has_cyrillic = bool(_CYRILLIC_RE.search(tok))
     if has_cyrillic:
         return True
-    if has_latin and any(ch in _GREEK_CONFUSABLES for ch in tok):
-        return True
-    return False
+    return has_latin and any(ch in _GREEK_CONFUSABLES for ch in tok)
 
 
 def _has_unsafe_prophecy_in_requires(body: str) -> bool:
@@ -435,7 +433,7 @@ def verdict_has_high_or_critical(verdict_text: str | None) -> bool:
     if not verdict_text:
         return False
     stripped = verdict_text.strip()
-    if stripped.startswith("{") or stripped.startswith("["):
+    if stripped.startswith(("{", "[")):
         try:
             obj = json.loads(stripped)
             stack = [obj]
@@ -475,6 +473,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON output")
     parser.add_argument("--diff", type=Path, help="Optional path to Scales.lock contract diff file")
     parser.add_argument("--mutate", action="store_true", help="Run Layer B semantic mutation audit against --theorem-cmd")
+    parser.add_argument(
+        "--deep-mutate",
+        "--whole-body",
+        dest="deep_mutate",
+        action="store_true",
+        help="Include return-type-aware whole-body degenerate cheats + automatic stale proof pruning",
+    )
+    parser.add_argument(
+        "--pr-table",
+        action="store_true",
+        help="Emit danger-tiered PR Markdown table for mutation results (escapes @ mentions)",
+    )
     parser.add_argument("--theorem-cmd", default="", help="Prover command string for --mutate (e.g. 'rattle theorem ...')")
     parser.add_argument("--cache-target", default="build/audit.theorem.cache", help="Validated build/*.cache path to purge per mutant")
     parser.add_argument("--use-wsl", action="store_true", help="Force running --mutate theorem command inside WSL2")
@@ -522,29 +532,41 @@ def main(argv: list[str] | None = None) -> int:
     layer_a_findings = scan_layer_a(spec_text, filename=str(args.spec))
 
     surviving_mutants: list[str] = []
+    mutation_results = []
     mutation_failed_closed = False
-    if args.mutate:
+    if args.mutate or args.deep_mutate:
         if not args.theorem_cmd.strip():
-            print("scales audit: --mutate requires --theorem-cmd '<rattle theorem ...>'", file=sys.stderr)
+            print("scales audit: --mutate/--deep-mutate requires --theorem-cmd '<rattle theorem ...>'", file=sys.stderr)
             return 2
-        results = run_mutation_audit(
-            args.spec,
-            shlex.split(args.theorem_cmd),
-            args.cache_target,
-            use_wsl=(True if args.use_wsl else None),
-            workspace_root=args.workspace,
-        )
+        try:
+            results = run_mutation_audit(
+                args.spec,
+                shlex.split(args.theorem_cmd),
+                args.cache_target,
+                use_wsl=(True if args.use_wsl else None),
+                workspace_root=args.workspace,
+                include_whole_body=bool(args.deep_mutate),
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        mutation_results = results
         killed_count = 0
         for r in results:
             if r.status == "KILLED":
                 killed_count += 1
             elif r.status == "SURVIVED":
-                surviving_mutants.append(f"{r.mutant_id} {r.rule} line {r.line_no} (exit={r.exit_code})")
+                pruned_tag = " [PRUNED_OLD_PROOFS]" if r.pruned_old_proofs else ""
+                surviving_mutants.append(
+                    f"[{r.tier}] {r.mutant_id} {r.fn_name or '<module>'} {r.rule} line {r.line_no} (exit={r.exit_code}){pruned_tag}"
+                )
             elif r.status == "BASELINE_FAILED":
                 mutation_failed_closed = True
                 surviving_mutants.append(f"BASELINE_FAILED (unmutated --theorem-cmd exited {r.exit_code})")
             else:
-                surviving_mutants.append(f"{r.status}: {r.mutant_id} {r.rule} line {r.line_no} (exit={r.exit_code})")
+                surviving_mutants.append(
+                    f"{r.status}: [{r.tier}] {r.mutant_id} {r.rule} line {r.line_no} (exit={r.exit_code})"
+                )
         if results and killed_count == 0:
             mutation_failed_closed = True
 
@@ -570,7 +592,9 @@ def main(argv: list[str] | None = None) -> int:
             else 0
         )
 
-    if args.as_json:
+    if args.pr_table and mutation_results:
+        print(format_mutation_pr_table(mutation_results, layer_a_findings=layer_a_findings))
+    elif args.as_json:
         print(json.dumps(packet, indent=2))
     else:
         print(format_cold_audit_markdown(packet))

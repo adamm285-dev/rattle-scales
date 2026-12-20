@@ -43,14 +43,20 @@ Before running live proof commands, confirm:
 
 5. **Check Proof Ergonomics & Spec Integrity Before Committing:**
    ```bash
+   scales env-check
    scales lemmas <symbol>
    scales impact <crate>
    scales tree --io
-   scales audit --spec <file.rt> --mutate --theorem-cmd "<rattle theorem ...>" --agent
+   scales diff <old.rt> <new.rt> --prove
+   scales audit --spec <file.rt> --deep-mutate --pr-table --theorem-cmd "<rattle theorem ...>" --agent
+   scales attest --run-kernel --json
    ```
 
-## AnTT Proof Patterns & Traps (Parsers & Bounded Loops)
+## AnTT Proof Patterns & Traps (Parsers, Spec Anchors & Bounded Loops)
 
+- **Concrete golden-vector `refl` spec anchors (`proofs/Examples.antt`):** Prove concrete byte-for-byte expectations directly against `specs/*.antt` functions via `= refl` inside AnTT so abstract protocol specs stay anchored to exact wire formats inside the proof kernel (shrinking Gap A; pattern seen in `Silent-Wolf-Labs/rattle-gtpu`).
+- **One-line codec round-trips:** Try `grind (with_elements)` before writing manual structural induction for `decode (encode x) ≡ Ok x`.
+- **Never stuff plain proof terms into `first_of (...)`:** AnTT's `first_of` rejects ordinary proof terms (`subst ...`, `rw (...)`). When an agent tries alternative proof expressions, test candidates individually rather than wrapping them inside `first_of (...)` (pattern empirically confirmed in `archit15singh/proofbench`).
 - **Base-2 inductive counter bounds (avoid opaque `16 ^ k`):** AnTT's `grind` reduces powers of `2` (`2 ^ n`) natively while leaving `16 ^ n` opaque. For hex or multi-bit accumulators, state loop invariants as `acc < 2 ^ (4 * positive_part now.k)` paired with `now.k ≤ 4` and discharge with `grind (pow-suc, one-le-pow)` (pattern validated in `Zdgsd/rattle-json`).
 - **Monotonic cursor invariants on parser structs:** Pair an `in_bounds` invariant (`p.pos ≤ p.len`) with a `pos-monotone` postcondition (`old.pos ≤ new.pos`, or strict `old.pos < new.pos` on progress steps) so nested byte-parser loops discharge termination measures without manual induction.
 - **Keep `PartPasses` MIR variable count small:** Split multi-step `Vec::push` builders into small `#[total]` helpers when `rattle typing` reports `PartPasses` `false`.

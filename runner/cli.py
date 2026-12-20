@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import math
 import os
@@ -11,10 +12,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zipfile
+import zlib
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import TextIO
 
+from runner.archive_ingest import validate_and_extract_package_zip
+from runner.attest import build_workspace_attestation, build_workspace_status
+from runner.env_check import format_env_check_text, run_env_check
 from runner.os_layer import (
     APP_NAME,
     DEFAULT_WSL_DISTRO,
@@ -30,8 +36,22 @@ from runner.os_layer import (
     scaffold_new_crate,
     walk_workspace_files,
 )
+from runner.policy import audit_call_site_proof_policy
+from runner.revisions import (
+    append_revision_to_lockfile,
+    generate_governance_templates,
+    verify_revisions_ledger,
+)
+from runner.toolchain import (
+    build_hermetic_compiler_env,
+    check_if_io_tests_output,
+    relativize_rattle_argv,
+    resolve_toolchain_layout,
+)
 from runner.workspace_intel import (
+    _discover_workspace_crates_checked,
     _parse_scales_manifest,
+    _read_bounded_text,
     audit_verdict_axioms_files,
     compute_crate_impact,
     compute_file_sha256,
@@ -40,9 +60,11 @@ from runner.workspace_intel import (
     parse_lockfile_security,
     scan_unconfined_fns,
     search_lemmas,
+    verify_locked_workspace,
     verify_lockfile_toolchain,
     verify_lockfile_unconfined,
     verify_security_gates,
+    verify_verdict_binary_identity,
     verify_workspace_source_security,
 )
 
@@ -180,6 +202,7 @@ def run_host_cmd(
     use_wsl: bool | None = None,
     stdin_text: str | None = None,
     capture: bool = False,
+    hermetic_env: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     full_cmd = build_backend_cmd(cmd, cwd=cwd, use_wsl=use_wsl)
     if full_cmd:
@@ -187,9 +210,14 @@ def run_host_cmd(
         is_bare = bool(exe) and "/" not in exe and "\\" not in exe and not Path(exe).is_absolute()
         if exe in ("wsl", "docker") or (os.name == "nt" and is_bare):
             full_cmd = [resolve_system_binary(exe)] + full_cmd[1:]
-    return subprocess.run(
-        full_cmd, cwd=cwd, input=stdin_text, capture_output=capture, text=True, check=False
-    )
+    effective_backend = "wsl" if use_wsl is True else ("native" if use_wsl is False else detect_backend())
+    run_env = build_hermetic_compiler_env() if (hermetic_env and effective_backend == "native") else None
+    try:
+        return subprocess.run(
+            full_cmd, cwd=cwd, input=stdin_text, capture_output=capture, text=True, env=run_env, check=False
+        )
+    except FileNotFoundError as exc:
+        return subprocess.CompletedProcess(full_cmd, 127, stdout="", stderr=str(exc))
 
 
 def _sanitize_crate_name(stem: str) -> str:
@@ -288,10 +316,11 @@ def _resolve_live_rattle_argv(
         raise ValueError(f"{APP_NAME}: --stage1 bootstrap compiler is forbidden for proved step {step!r}")
     if unproved_safe and step in proved_steps:
         raise ValueError(f"{APP_NAME}: --unproved-safe is only for unproved builds, not proved step {step!r}")
+    layout = resolve_toolchain_layout()
     if use_stage1:
-        rattle_bin = os.environ.get("RATTLE_STAGE1_BIN", "/root/src/rattle/rattle/build/stage1/bootstrap")
+        rattle_bin = layout.stage1_bin
     else:
-        rattle_bin = os.environ.get("RATTLE_BIN", "/root/src/rattle/rattle/build/rattle")
+        rattle_bin = layout.rattle_bin
     resolved = [rattle_bin] + tokens[1:]
     if unproved_safe and step in ("build", "object") and "--fuel" not in resolved:
         resolved = resolved[:2] + ["--fuel", "0"] + resolved[2:]
@@ -319,7 +348,249 @@ def _resolve_live_rattle_argv(
         extra = shlex.split(logic_args_env)
         if len(resolved) >= 2:
             resolved = resolved[:2] + extra + resolved[2:]
-    return resolved
+    return relativize_rattle_argv(resolved, workspace_dir)
+
+
+def _extract_output_artifacts(tokens: list[str]) -> set[str]:
+    outs: set[str] = set()
+    for idx, tok in enumerate(tokens):
+        if tok in ("--output", "--codegen-output", "--export-output") and idx + 1 < len(tokens):
+            outs.add(tokens[idx + 1])
+        elif tok.startswith(("--output=", "--codegen-output=", "--export-output=")):
+            outs.add(tok.split("=", 1)[1])
+    return outs
+
+
+def execute_plan_parallel(
+    plan_lines: Iterable[str],
+    memory_budget_gb: float = DEFAULT_MEMORY_BUDGET_GB,
+    jobs: int = 2,
+    exec_fn: Callable[[list[str]], int] | None = None,
+    transcript_out: list[dict[str, object]] | None = None,
+    out_stream: TextIO | None = None,
+    cwd: Path | None = None,
+    require_ok_sentinel: bool = False,
+    require_nonempty_exec: bool = False,
+    allow_unproved: bool = True,
+    stage1: bool = False,
+    unproved_safe: bool = False,
+) -> int:
+    """RAM-capped parallel DAG executor: runs independent crate steps concurrently while honoring memory_budget_gb and artifact deps."""
+    out = out_stream or sys.stdout
+    if not math.isfinite(memory_budget_gb) or memory_budget_gb <= 0:
+        print(f"{APP_NAME}: invalid memory budget: {memory_budget_gb}", file=out)
+        return 2
+    max_workers = max(1, int(jobs))
+    ws = cwd or Path.cwd()
+    purge_runner = exec_fn or (lambda cmd: run_host_cmd(cmd, cwd=ws).returncode)
+
+    # First pass: validate syntax, collect prints, and group PURGE_CACHE + EXEC units deterministically
+    units: list[dict[str, object]] = []
+    pending_purges: list[str] = []
+    prints: list[str] = []
+    saw_ok = False
+    for raw in plan_lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if line in ("OK", "CHECK_OK"):
+            saw_ok = True
+            continue
+        if line.startswith("PURGE_CACHE "):
+            target = line[len("PURGE_CACHE ") :].strip()
+            if not validate_cache_target(target):
+                print(f"{APP_NAME}: rejected unsafe PURGE_CACHE target: {target}", file=out)
+                return 2
+            pending_purges.append(target)
+        elif line.startswith("EXEC "):
+            cmd_str = line[len("EXEC ") :].strip()
+            try:
+                tokens = shlex.split(cmd_str)
+            except ValueError as exc:
+                print(f"{APP_NAME}: malformed EXEC command ({exc}): {cmd_str}", file=out)
+                return 2
+            err = _validate_exec_tokens(tokens, allow_unproved=allow_unproved)
+            if err:
+                print(f"{APP_NAME}: rejected EXEC command ({err})", file=out)
+                return 2
+            try:
+                resolved_argv = _resolve_live_rattle_argv(
+                    tokens, workspace_dir=ws, stage1=stage1, unproved_safe=unproved_safe
+                )
+            except ValueError as exc:
+                print(f"{APP_NAME}: rejected EXEC command ({exc})", file=out)
+                return 2
+            effective_tokens = ["rattle", *resolved_argv[1:]]
+            post_err = _validate_exec_tokens(effective_tokens, allow_unproved=allow_unproved)
+            if post_err:
+                print(f"{APP_NAME}: rejected resolved EXEC command ({post_err})", file=out)
+                return 2
+            needed = step_memory_gb(effective_tokens)
+            if needed > memory_budget_gb:
+                print(f"{APP_NAME}: step exceeds memory budget ({needed:.1f}GB > {memory_budget_gb:.1f}GB)", file=out)
+                return 2
+            units.append(
+                {
+                    "idx": len(units),
+                    "purges": pending_purges,
+                    "effective_tokens": effective_tokens,
+                    "resolved_argv": resolved_argv,
+                    "crate_name": _extract_crate_name_from_exec(effective_tokens),
+                    "kind_tag": _infer_exec_kind_tag(effective_tokens),
+                    "needed_gb": needed,
+                    "outputs": _extract_output_artifacts(effective_tokens),
+                }
+            )
+            pending_purges = []
+        elif line.startswith("PRINT "):
+            prints.append(line[len("PRINT ") :])
+        elif line.startswith("ERR "):
+            print(f"{APP_NAME} error: {line[len('ERR ') :]}", file=out)
+            return 1
+        else:
+            print(f"{APP_NAME}: unknown core directive: {line}", file=out)
+            return 2
+
+    if require_ok_sentinel and not saw_ok:
+        print(f"{APP_NAME}: truncated core output (missing OK sentinel)", file=out)
+        return 2
+    if require_nonempty_exec and not units:
+        print(f"{APP_NAME}: core planner emitted zero EXEC steps", file=out)
+        return 2
+
+    trailing_purges = list(pending_purges)
+    pending_purges = []
+
+    # Build step DAG: serialize same crate, honor workspace crate dep closure, artifact producers -> consumers, barrier on link/verdict
+    has_root_manifest = ws.is_dir() and (ws / "Scales.toml").is_file()
+    if ws.is_dir():
+        discovered_crates, disc_errors = _discover_workspace_crates_checked(ws)
+    else:
+        discovered_crates, disc_errors = {}, []
+    crate_dep_closure: dict[str, set[str]] = {}
+    for cname in discovered_crates:
+        seen_d: set[str] = set()
+        stack = [str(d) for d in list(discovered_crates[cname].get("deps", []))]  # type: ignore[arg-type]
+        while stack:
+            cur = stack.pop()
+            if cur in seen_d:
+                continue
+            seen_d.add(cur)
+            if cur in discovered_crates:
+                stack.extend(str(d) for d in list(discovered_crates[cur].get("deps", [])))  # type: ignore[arg-type]
+        crate_dep_closure[cname] = seen_d
+
+    deps: list[set[int]] = [set() for _ in units]
+    for i, u in enumerate(units):
+        toks: list[str] = list(u["effective_tokens"])  # type: ignore[arg-type]
+        tok_set = set(toks)
+        u_crate = str(u["crate_name"])
+        u_dep_crates = crate_dep_closure.get(u_crate, set())
+        is_barrier = u["kind_tag"] in (STEP_KIND_TAGS["link"], STEP_KIND_TAGS["verdict"])
+        # Fail closed: if workspace has a manifest with discovery errors or an unrecognized crate, serialize conservatively
+        force_serial = has_root_manifest and (bool(disc_errors) or (u_crate not in discovered_crates))
+        for j in range(i):
+            prev = units[j]
+            prev_crate = str(prev["crate_name"])
+            if force_serial or is_barrier or prev_crate == u_crate or prev_crate in u_dep_crates:
+                deps[i].add(j)
+                continue
+            prev_outs: set[str] = prev["outputs"]  # type: ignore[assignment]
+            if prev_outs and any(o in tok_set or any(t.endswith("=" + o) for t in toks) for o in prev_outs):
+                deps[i].add(j)
+
+    completed: set[int] = set()
+    scheduled: set[int] = set()
+    unit_records: dict[int, list[dict[str, object]]] = {}
+    in_flight_gb = 0.0
+    first_error: int | None = None
+
+    def _run_unit(u: dict[str, object]) -> tuple[int, int, list[dict[str, object]], str | None]:
+        recs: list[dict[str, object]] = []
+        purges: list[str] = list(u["purges"])  # type: ignore[arg-type]
+        cache_absent = False
+        for target in purges:
+            if not safe_purge_cache(target, purge_runner):
+                return int(u["idx"]), 2, recs, f"{APP_NAME}: rejected symlink or failed to purge cache {target}"  # type: ignore[arg-type]
+            recs.append(_make_purge_record(target))
+            cache_absent = True
+        eff_toks: list[str] = list(u["effective_tokens"])  # type: ignore[arg-type]
+        res_argv: list[str] = list(u["resolved_argv"])  # type: ignore[arg-type]
+        rc = (
+            exec_fn(eff_toks)
+            if exec_fn is not None
+            else run_host_cmd(res_argv, cwd=ws, hermetic_env=True).returncode
+        )
+        rec: dict[str, object] = {
+            "kind_tag": u["kind_tag"],
+            "crate_name": u["crate_name"],
+            "argv": eff_toks,
+            "exit_code": rc,
+            "cache_absent_before": cache_absent,
+            "cache_target": "",
+        }
+        if rc == 0:
+            io_status = check_if_io_tests_output(eff_toks, ws)
+            if io_status is not None:
+                rec["io_tests_status"] = io_status
+        recs.append(rec)
+        return int(u["idx"]), rc, recs, None  # type: ignore[arg-type]
+
+    futures: dict[concurrent.futures.Future[tuple[int, int, list[dict[str, object]], str | None]], dict[str, object]] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        while len(completed) < len(units):
+            if first_error is not None and not futures:
+                break
+            if first_error is None:
+                for u in units:
+                    uid = int(u["idx"])  # type: ignore[arg-type]
+                    if uid in scheduled or not deps[uid].issubset(completed):
+                        continue
+                    needed = float(u["needed_gb"])  # type: ignore[arg-type]
+                    if len(futures) < max_workers and (in_flight_gb + needed <= memory_budget_gb + 1e-9):
+                        scheduled.add(uid)
+                        in_flight_gb += needed
+                        futures[pool.submit(_run_unit, u)] = u
+            if not futures:
+                break
+            done, _ = concurrent.futures.wait(futures.keys(), return_when=concurrent.futures.FIRST_COMPLETED)
+            for fut in done:
+                u = futures.pop(fut)
+                uid, rc, recs, err_msg = fut.result()
+                in_flight_gb = max(0.0, in_flight_gb - float(u["needed_gb"]))  # type: ignore[arg-type]
+                unit_records[uid] = recs
+                if err_msg:
+                    print(err_msg, file=out)
+                if rc != 0 and first_error is None:
+                    first_error = rc
+                completed.add(uid)
+
+    if transcript_out is not None:
+        for uid in sorted(unit_records):
+            transcript_out.extend(unit_records[uid])
+    if first_error is not None:
+        return first_error
+    for target in trailing_purges:
+        if not safe_purge_cache(target, purge_runner):
+            print(f"{APP_NAME}: rejected symlink or failed to purge cache {target}", file=out)
+            return 2
+        if transcript_out is not None:
+            transcript_out.append(_make_purge_record(target))
+    for msg in prints:
+        print(msg, file=out)
+    return 0
+
+
+def _make_purge_record(target: str) -> dict[str, object]:
+    """Build a canonical 6-key PURGE_CACHE transcript record consumed by format_transcript."""
+    return {
+        "kind_tag": 0,
+        "crate_name": _extract_crate_name_from_cache(target),
+        "argv": ["PURGE_CACHE", target],
+        "exit_code": 0,
+        "cache_absent_before": True,
+        "cache_target": target,
+    }
 
 
 def execute_plan(
@@ -335,7 +606,23 @@ def execute_plan(
     allow_unproved: bool = True,
     stage1: bool = False,
     unproved_safe: bool = False,
+    jobs: int = 1,
 ) -> int:
+    if jobs > 1 and not plan_only:
+        return execute_plan_parallel(
+            plan_lines,
+            memory_budget_gb=memory_budget_gb,
+            jobs=jobs,
+            exec_fn=exec_fn,
+            transcript_out=transcript_out,
+            out_stream=out_stream,
+            cwd=cwd,
+            require_ok_sentinel=require_ok_sentinel,
+            require_nonempty_exec=require_nonempty_exec,
+            allow_unproved=allow_unproved,
+            stage1=stage1,
+            unproved_safe=unproved_safe,
+        )
     out = out_stream or sys.stdout
     if not math.isfinite(memory_budget_gb) or memory_budget_gb <= 0:
         print(f"{APP_NAME}: invalid memory budget: {memory_budget_gb}", file=out)
@@ -364,16 +651,7 @@ def execute_plan(
                 print(f"{APP_NAME}: rejected symlink or failed to purge cache {target}", file=out)
                 return 2
             if transcript_out is not None:
-                transcript_out.append(
-                    {
-                        "kind_tag": 0,
-                        "crate_name": _extract_crate_name_from_cache(target),
-                        "argv": ["PURGE_CACHE", target],
-                        "exit_code": 0,
-                        "cache_absent_before": True,
-                        "cache_target": target,
-                    }
-                )
+                transcript_out.append(_make_purge_record(target))
             cache_absent_for_next = True
         elif line.startswith("EXEC "):
             cmd_str = line[len("EXEC ") :].strip()
@@ -425,18 +703,25 @@ def execute_plan(
                     file=out,
                 )
                 return 2
-            rc = exec_fn(effective_tokens) if exec_fn is not None else run_host_cmd(resolved_argv, cwd=ws).returncode
+            rc = (
+                exec_fn(effective_tokens)
+                if exec_fn is not None
+                else run_host_cmd(resolved_argv, cwd=ws, hermetic_env=True).returncode
+            )
             if transcript_out is not None:
-                transcript_out.append(
-                    {
-                        "kind_tag": _infer_exec_kind_tag(effective_tokens),
-                        "crate_name": _extract_crate_name_from_exec(effective_tokens),
-                        "argv": effective_tokens,
-                        "exit_code": rc,
-                        "cache_absent_before": cache_absent_for_next,
-                        "cache_target": "",
-                    }
-                )
+                rec: dict[str, object] = {
+                    "kind_tag": _infer_exec_kind_tag(effective_tokens),
+                    "crate_name": _extract_crate_name_from_exec(effective_tokens),
+                    "argv": effective_tokens,
+                    "exit_code": rc,
+                    "cache_absent_before": cache_absent_for_next,
+                    "cache_target": "",
+                }
+                if rc == 0:
+                    io_status = check_if_io_tests_output(effective_tokens, ws)
+                    if io_status is not None:
+                        rec["io_tests_status"] = io_status
+                transcript_out.append(rec)
             cache_absent_for_next = False
             if rc != 0:
                 return rc
@@ -492,24 +777,6 @@ def _collect_verdict_axiom_lines(workspace_dir: Path) -> list[str]:
     return found
 
 
-def _verify_verdict_binary_identity(workspace_dir: Path) -> str | None:
-    """If both build/<bin> and build/<bin>.verdict exist, verify streaming SHA-256 equality and reject symlinks."""
-    build_dir = workspace_dir / "build"
-    if not build_dir.is_dir():
-        return None
-    for vp in sorted(build_dir.glob("*.verdict")):
-        if vp.is_symlink():
-            return f"{APP_NAME}: refusing symlink verdict artifact: {vp}"
-        if not vp.is_file():
-            continue
-        bin_path = vp.with_suffix("")
-        if bin_path.is_symlink():
-            return f"{APP_NAME}: refusing symlink binary artifact: {bin_path}"
-        if bin_path.is_file() and compute_file_sha256(vp) != compute_file_sha256(bin_path):
-            return f"{APP_NAME}: binary-to-verdict mismatch: {bin_path} != {vp}"
-    return None
-
-
 def _format_core_failure(proc: subprocess.CompletedProcess[str]) -> str:
     parts = [p.strip() for p in (proc.stdout, proc.stderr) if p and p.strip()]
     if parts:
@@ -533,10 +800,8 @@ def _resolve_live_toolchain_sha256(
     stage1: bool = False,
 ) -> str | None:
     use_stage1 = stage1 or os.environ.get("SCALES_STAGE1", "").strip() == "1"
-    if not use_stage1:
-        rattle_bin = os.environ.get("RATTLE_BIN", "/root/src/rattle/rattle/build/rattle")
-    else:
-        rattle_bin = os.environ.get("RATTLE_STAGE1_BIN", "/root/src/rattle/rattle/build/stage1/bootstrap")
+    layout = resolve_toolchain_layout()
+    rattle_bin = layout.stage1_bin if use_stage1 else layout.rattle_bin
     if detect_backend() == "native":
         local_p = Path(rattle_bin)
         if _is_symlink_or_junction(local_p):
@@ -549,11 +814,54 @@ def _resolve_live_toolchain_sha256(
     return None
 
 
+_REMOTE_HASH_TREE_PY = (
+    "import hashlib, os, sys\n"
+    "from pathlib import Path\n"
+    "r = Path(sys.argv[1])\n"
+    "if not r.is_dir() or r.is_symlink():\n"
+    "    sys.exit(2)\n"
+    "es = []\n"
+    "rs = str(r)\n"
+    "for dp, dns, fns in os.walk(rs, topdown=True, followlinks=False):\n"
+    "    b = Path(dp)\n"
+    "    kd = []\n"
+    "    for d in sorted(dns):\n"
+    "        if d == '.git':\n"
+    "            continue\n"
+    "        cd = b / d\n"
+    "        if cd.is_symlink():\n"
+    "            es.append((cd.relative_to(r).as_posix(), cd))\n"
+    "            continue\n"
+    "        kd.append(d)\n"
+    "    dns[:] = kd\n"
+    "    for fn in sorted(fns):\n"
+    "        p = b / fn\n"
+    "        if p.is_symlink() or p.is_file():\n"
+    "            es.append((p.relative_to(r).as_posix(), p))\n"
+    "es.sort(key=lambda x: x[0])\n"
+    "h = hashlib.sha256()\n"
+    "for rel, p in es:\n"
+    "    rb = rel.encode('utf-8')\n"
+    "    if p.is_symlink():\n"
+    "        lt = os.readlink(p).encode('utf-8')\n"
+    "        h.update(f'L:{len(rb)}:'.encode() + rb + f':{len(lt)}:'.encode() + lt + b'\\n')\n"
+    "        continue\n"
+    "    sz = p.stat().st_size\n"
+    "    h.update(f'F:{len(rb)}:'.encode() + rb + f':{sz}:'.encode())\n"
+    "    with p.open('rb') as fh:\n"
+    "        while chunk := fh.read(65536):\n"
+    "            h.update(chunk)\n"
+    "    h.update(b'\\n')\n"
+    "print(h.hexdigest())\n"
+)
+
+
 def _resolve_live_logic_sha256(
     cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
     cwd: Path | None = None,
 ) -> str | None:
-    logic_path = os.environ.get("SCALES_CHECKED_LOGIC", "").strip()
+    layout = resolve_toolchain_layout()
+    logic_path = layout.checked_logic or ""
     if not logic_path:
         return None
     if detect_backend() == "native":
@@ -567,6 +875,72 @@ def _resolve_live_logic_sha256(
     proc = cmd_fn(["sha256sum", logic_path], cwd=cwd, capture=True)
     if proc.returncode == 0 and proc.stdout.strip():
         return proc.stdout.strip().split()[0].lower()
+    # Directory checked_logic inside WSL2/Docker: use exact length-framed hash_tree algorithm for cross-backend parity
+    dir_proc = cmd_fn(["python3", "-P", "-c", _REMOTE_HASH_TREE_PY, logic_path], cwd=cwd, capture=True)
+    if dir_proc.returncode == 0 and dir_proc.stdout.strip():
+        return dir_proc.stdout.strip().split()[0].lower()
+    return None
+
+
+def _resolve_live_antt_core_sha256(
+    cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
+    cwd: Path | None = None,
+) -> str | None:
+    layout = resolve_toolchain_layout()
+    antt_bin = layout.antt_core_bin
+    if detect_backend() == "native":
+        local_p = Path(antt_bin)
+        if _is_symlink_or_junction(local_p):
+            return None
+        if local_p.is_file():
+            return compute_file_sha256(local_p)
+    proc = cmd_fn(["sha256sum", antt_bin], cwd=cwd, capture=True)
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip().split()[0].lower()
+    return None
+
+
+def _resolve_live_toolchain_pins(
+    ws: Path,
+    *,
+    cmd_fn: Callable[..., subprocess.CompletedProcess[str]] = run_host_cmd,
+    rattle_sha256: str | None = None,
+    stage1: bool = False,
+    lock_meta: dict[str, object] | None = None,
+) -> tuple[str | None, str | None, str | None]:
+    """Resolve live (rattle, checked_logic, antt_core) SHA-256 hashes only for pins declared in Scales.lock."""
+    meta = lock_meta
+    if meta is None:
+        lock_path = ws / "Scales.lock"
+        meta = parse_lockfile_security(lock_path) if (lock_path.is_file() and not _is_symlink_or_junction(lock_path)) else {}
+    live_rattle = rattle_sha256
+    if live_rattle is None and meta.get("rattle_toolchain_sha256") is not None:
+        live_rattle = _resolve_live_toolchain_sha256(cmd_fn=cmd_fn, cwd=ws, stage1=stage1)
+    live_logic = (
+        _resolve_live_logic_sha256(cmd_fn=cmd_fn, cwd=ws) if meta.get("checked_logic_sha256") is not None else None
+    )
+    live_antt = (
+        _resolve_live_antt_core_sha256(cmd_fn=cmd_fn, cwd=ws) if meta.get("antt_core_sha256") is not None else None
+    )
+    return live_rattle, live_logic, live_antt
+
+
+def _validate_safe_output_path(out_path: Path, *, workspace_root: Path | None = None) -> str | None:
+    """Reject symlink/junction leaf OR ancestor directories (and workspace escape when workspace_root is given)."""
+    abs_target = out_path if out_path.is_absolute() else (Path.cwd() / out_path)
+    check_nodes = [abs_target] + list(abs_target.parents)
+    for node in check_nodes:
+        if node.parent == node:
+            break
+        if _is_symlink_or_junction(node):
+            return f"{APP_NAME}: refusing symlink or junction output path component: {node}"
+    if workspace_root is not None:
+        if _is_symlink_or_junction(workspace_root):
+            return f"{APP_NAME}: refusing symlink or junction workspace root: {workspace_root}"
+        try:
+            abs_target.parent.resolve().relative_to(workspace_root.resolve())
+        except ValueError:
+            return f"{APP_NAME}: output path escapes workspace boundary: {out_path}"
     return None
 
 
@@ -576,28 +950,36 @@ def _preflight_lockfile_guards(
     rattle_sha256: str | None = None,
     stage1: bool = False,
 ) -> list[str]:
-    """Enforce source security (#[path], include!, invisible/bidi Unicode) and Scales.lock toolchain/unconfined pins."""
+    """Enforce source security (#[path], include!, invisible/bidi Unicode, Origin isolation), [policy], revisions ledger, and Scales.lock pins."""
     errors: list[str] = list(verify_workspace_source_security(ws))
+    for perr in audit_call_site_proof_policy(ws):
+        if perr not in errors:
+            errors.append(perr)
     lock_path = ws / "Scales.lock"
     if not lock_path.exists() and not lock_path.is_symlink():
         return errors
+    for rerr in verify_revisions_ledger(lock_path, workspace_dir=ws):
+        if rerr not in errors:
+            errors.append(rerr)
     meta = parse_lockfile_security(lock_path)
     lock_errors: list[str] = list(meta.get("errors", []))  # type: ignore[arg-type]
     if lock_errors:
         errors.extend(lock_errors)
         return errors
-    if meta["rattle_toolchain_sha256"] is not None or meta["checked_logic_sha256"] is not None:
-        live_sha = rattle_sha256
-        if live_sha is None and meta["rattle_toolchain_sha256"] is not None:
-            live_sha = _resolve_live_toolchain_sha256(cmd_fn=cmd_fn, cwd=ws, stage1=stage1)
-        live_logic = (
-            _resolve_live_logic_sha256(cmd_fn=cmd_fn, cwd=ws) if meta["checked_logic_sha256"] is not None else None
+    if (
+        meta["rattle_toolchain_sha256"] is not None
+        or meta["checked_logic_sha256"] is not None
+        or meta.get("antt_core_sha256") is not None
+    ):
+        live_sha, live_logic, live_antt = _resolve_live_toolchain_pins(
+            ws, cmd_fn=cmd_fn, rattle_sha256=rattle_sha256, stage1=stage1, lock_meta=meta
         )
         errors.extend(
             verify_lockfile_toolchain(
                 ws,
                 actual_rattle_sha256=live_sha,
                 actual_logic_sha256=live_logic,
+                actual_antt_core_sha256=live_antt,
                 lock_meta=meta,
             )
         )
@@ -618,10 +1000,14 @@ def run_core_and_execute(
     stage1: bool = False,
     unproved_safe: bool = False,
     rattle_sha256: str | None = None,
+    locked: bool = False,
+    frozen: bool = False,
+    jobs: int = 1,
 ) -> int:
-    """Fail closed on lockfile drift, non-zero core exit, truncated stdout, empty plans, disallowed axioms, or transcript drift."""
+    """Fail closed on lockfile drift, --locked/--frozen violations, non-zero core exit, truncated stdout, empty plans, disallowed axioms, or transcript drift."""
     ws = workspace_dir or Path.cwd()
     sub = args[0] if args else "check"
+    effective_locked = locked or frozen
     effective_stage1 = stage1 or os.environ.get("SCALES_STAGE1", "").strip() == "1"
     if effective_stage1 and sub == "prove":
         sys.stderr.write(f"{APP_NAME}: --stage1 is forbidden for `scales prove` (unproved builds only)\n")
@@ -629,6 +1015,12 @@ def run_core_and_execute(
     if unproved_safe and sub == "prove":
         sys.stderr.write(f"{APP_NAME}: --unproved-safe is only for unproved builds, not `scales prove`\n")
         return 2
+    if effective_locked:
+        locked_errs = verify_locked_workspace(ws)
+        if locked_errs:
+            for msg in locked_errs:
+                sys.stderr.write(msg + "\n")
+            return 1
     if sub in ("build", "run") and not plan_only and not unproved_safe:
         narrow_types = detect_narrow_integer_types(ws)
         if narrow_types:
@@ -669,11 +1061,12 @@ def run_core_and_execute(
         allow_unproved=(sub != "prove"),
         stage1=effective_stage1,
         unproved_safe=unproved_safe,
+        jobs=jobs,
     )
     if rc != 0 or plan_only:
         return rc
     if sub == "prove":
-        mismatch = _verify_verdict_binary_identity(ws)
+        mismatch = verify_verdict_binary_identity(ws)
         if mismatch:
             sys.stderr.write(mismatch + "\n")
             return 1
@@ -714,7 +1107,24 @@ def run_core_and_execute(
 
 def _run_strict_core(workspace_dir: Path) -> int:
     """Invoke independent proved kernel (`antt-core --kernel both`) over emitted .contracts/.theorem/.typing.cache dirs."""
-    antt_core = os.environ.get("ANTT_CORE_BIN", "/root/src/rattle/antt/target/release/antt-core")
+    lock_path = workspace_dir / "Scales.lock"
+    if lock_path.is_file() and not _is_symlink_or_junction(lock_path):
+        meta = parse_lockfile_security(lock_path)
+        if meta.get("antt_core_sha256") is not None:
+            live_r, live_l, live_a = _resolve_live_toolchain_pins(workspace_dir, lock_meta=meta)
+            pin_errs = verify_lockfile_toolchain(
+                workspace_dir,
+                actual_rattle_sha256=live_r,
+                actual_logic_sha256=live_l,
+                actual_antt_core_sha256=live_a,
+                lock_meta=meta,
+            )
+            if pin_errs:
+                for e in pin_errs:
+                    sys.stderr.write(e + "\n")
+                return 1
+    layout = resolve_toolchain_layout()
+    antt_core = layout.antt_core_bin
     build_dir = workspace_dir / "build"
     if _is_symlink_or_junction(build_dir):
         sys.stderr.write(f"{APP_NAME}: --strict-core refusing symlink or junction build directory: {build_dir}\n")
@@ -739,12 +1149,26 @@ def _run_strict_core(workspace_dir: Path) -> int:
         "--allow-axioms",
         "Prim.Axiom.ac,Prim.Axiom.lem",
     ]
-    base_logic = os.environ.get("SCALES_CHECKED_LOGIC", "")
+    base_logic = layout.checked_logic or ""
     if base_logic:
-        cmd.extend(shlex.split(base_logic))
+        cmd.append(base_logic)
     cmd.extend(cache_inputs)
-    chk = run_host_cmd(cmd, cwd=workspace_dir, capture=False)
+    chk = run_host_cmd(cmd, cwd=workspace_dir, capture=False, hermetic_env=True)
     return chk.returncode
+
+
+def _run_sdcs_ext_module(module_name: str, sub_args: list[str]) -> int:
+    """Invoke a sibling sdcs_ext module with `-P` (safe path) so hostile workspace CWD files can never hijack imports."""
+    pkg_root = str(Path(__file__).resolve().parent.parent)
+    child_env = dict(os.environ)
+    existing_pp = child_env.get("PYTHONPATH", "")
+    parts = [p for p in existing_pp.split(os.pathsep) if p and p != pkg_root]
+    child_env["PYTHONPATH"] = os.pathsep.join([pkg_root, *parts])
+    return subprocess.run(
+        [sys.executable, "-P", "-m", module_name] + sub_args,
+        env=child_env,
+        check=False,
+    ).returncode
 
 
 def _parse_max_mem_gb(raw: str) -> float | None:
@@ -763,10 +1187,285 @@ def main(argv: list[str] | None = None) -> int:
         if sys.stdout.isatty() and "--agent" not in args and "--json" not in args:
             print(SCALES_BANNER)
         print(
-            f"Usage: {APP_NAME} <new|check|build|prove|run|plan|tree|lemmas|impact|verify-gates|fetch|vendor|cache|audit> [options]"
+            f"Usage: {APP_NAME} <new|check|build|prove|run|plan|tree|lemmas|impact|diff|revise|attest|status|env-check|verify-gates|init-governance|import-zip|fetch|vendor|cache|audit> [options]"
         )
         return 0
     sub = args[0]
+    if sub == "diff":
+        return _run_sdcs_ext_module("sdcs_ext.contract_diff", args[1:])
+    if sub == "env-check":
+        as_json = False
+        ws_dir = Path.cwd()
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--json":
+                as_json = True
+                idx += 1
+            elif tok == "--workspace":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} env-check: --workspace requires a directory path\n")
+                    return 2
+                ws_dir = Path(args[idx + 1])
+                idx += 2
+            else:
+                sys.stderr.write(f"{APP_NAME} env-check: unknown option {tok!r}\n")
+                return 2
+        rep = run_env_check(ws_dir)
+        print(json.dumps(rep, indent=2) if as_json else format_env_check_text(rep))
+        return 0 if rep["passed"] else 1
+    if sub == "status":
+        as_json = False
+        strict = False
+        run_core = False
+        ws_dir = Path.cwd()
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--json":
+                as_json = True
+                idx += 1
+            elif tok == "--strict":
+                strict = True
+                idx += 1
+            elif tok == "--run-kernel":
+                run_core = True
+                idx += 1
+            elif tok == "--workspace":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} status: --workspace requires a directory path\n")
+                    return 2
+                ws_dir = Path(args[idx + 1])
+                idx += 2
+            else:
+                sys.stderr.write(f"{APP_NAME} status: unknown option {tok!r}\n")
+                return 2
+        live_rattle_st, live_logic_st, live_antt_st = _resolve_live_toolchain_pins(ws_dir)
+        st = build_workspace_status(
+            ws_dir,
+            run_antt_core=run_core,
+            cmd_fn=(lambda cmd, cwd=None, capture=True: run_host_cmd(cmd, cwd=cwd, capture=capture, hermetic_env=True))
+            if run_core
+            else None,
+            actual_rattle_sha256=live_rattle_st,
+            actual_logic_sha256=live_logic_st,
+            actual_antt_core_sha256=live_antt_st,
+        )
+        if as_json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(f"[{APP_NAME} status] verdict={st['verdict']}")
+            for r in list(st.get("verdict_reasons", [])):  # type: ignore[arg-type]
+                print(f"  - {r}")
+        if strict or run_core:
+            return 0 if st["verdict"] in ("VERIFIED", "CONDITIONAL") else 1
+        return 1 if st["verdict"] == "FAILED" else 0
+    if sub == "attest":
+        as_json = False
+        run_core = False
+        strict = False
+        ws_dir = Path.cwd()
+        out_path: Path | None = None
+        antt_report_file: Path | None = None
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--json":
+                as_json = True
+                idx += 1
+            elif tok == "--run-kernel":
+                run_core = True
+                idx += 1
+            elif tok == "--strict":
+                strict = True
+                idx += 1
+            elif tok == "--workspace":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} attest: --workspace requires a directory path\n")
+                    return 2
+                ws_dir = Path(args[idx + 1])
+                idx += 2
+            elif tok == "--output":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} attest: --output requires a file path\n")
+                    return 2
+                out_path = Path(args[idx + 1])
+                idx += 2
+            elif tok == "--antt-report":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} attest: --antt-report requires a JSON file path\n")
+                    return 2
+                antt_report_file = Path(args[idx + 1])
+                idx += 2
+            else:
+                sys.stderr.write(f"{APP_NAME} attest: unknown option {tok!r}\n")
+                return 2
+        rep_json = None
+        if antt_report_file is not None:
+            if _is_symlink_or_junction(antt_report_file) or not antt_report_file.is_file():
+                sys.stderr.write(f"{APP_NAME} attest: invalid --antt-report file: {antt_report_file}\n")
+                return 2
+            try:
+                rep_json = _read_bounded_text(antt_report_file)
+            except (OSError, ValueError) as exc:
+                sys.stderr.write(f"{APP_NAME} attest: cannot read --antt-report: {exc}\n")
+                return 2
+        if out_path is not None:
+            out_err = _validate_safe_output_path(out_path)
+            if out_err:
+                sys.stderr.write(out_err + "\n")
+                return 2
+        live_rattle_att, live_logic_att, live_antt_att = _resolve_live_toolchain_pins(ws_dir)
+        att = build_workspace_attestation(
+            ws_dir,
+            run_antt_core=run_core,
+            cmd_fn=(lambda cmd, cwd=None, capture=True: run_host_cmd(cmd, cwd=cwd, capture=capture, hermetic_env=True)),
+            antt_report_json=rep_json,
+            actual_rattle_sha256=live_rattle_att,
+            actual_logic_sha256=live_logic_att,
+            actual_antt_core_sha256=live_antt_att,
+        )
+        if out_path is not None:
+            out_err_post = _validate_safe_output_path(out_path)
+            if out_err_post:
+                sys.stderr.write(out_err_post + "\n")
+                return 2
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(att, indent=2) + "\n", encoding="utf-8", newline="\n")
+        if as_json:
+            print(json.dumps(att, indent=2))
+        else:
+            print(f"[{APP_NAME} attest] verdict={att['verdict']} schema={att['schema']}")
+            for r in list(att.get("verdict_reasons", [])):  # type: ignore[arg-type]
+                print(f"  - {r}")
+        if strict or run_core:
+            return 0 if att["verdict"] in ("VERIFIED", "CONDITIONAL") else 1
+        return 1 if att["verdict"] == "FAILED" else 0
+    if sub == "revise":
+        crate_name = ""
+        reason = ""
+        ws_dir = Path.cwd()
+        receipt_p: Path | None = None
+        as_json = False
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--crate":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} revise: --crate requires a crate name\n")
+                    return 2
+                crate_name = args[idx + 1]
+                idx += 2
+            elif tok == "--reason":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} revise: --reason requires text\n")
+                    return 2
+                reason = args[idx + 1]
+                idx += 2
+            elif tok == "--workspace":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} revise: --workspace requires a directory path\n")
+                    return 2
+                ws_dir = Path(args[idx + 1])
+                idx += 2
+            elif tok == "--audit-receipt":
+                if idx + 1 >= len(args):
+                    sys.stderr.write(f"{APP_NAME} revise: --audit-receipt requires a file path\n")
+                    return 2
+                receipt_p = Path(args[idx + 1])
+                idx += 2
+            elif tok == "--json":
+                as_json = True
+                idx += 1
+            else:
+                sys.stderr.write(f"{APP_NAME} revise: unknown option {tok!r}\n")
+                return 2
+        if not crate_name or not reason:
+            sys.stderr.write(
+                f"Usage: {APP_NAME} revise --crate <name> --reason <text> [--workspace <dir>] [--audit-receipt <file>] [--json]\n"
+            )
+            return 2
+        discovered = discover_workspace_crates(ws_dir)
+        if crate_name not in discovered:
+            available = ", ".join(sorted(discovered)) or "none"
+            sys.stderr.write(
+                f"{APP_NAME} revise: crate {crate_name!r} not found in workspace {ws_dir} (found: {available})\n"
+            )
+            return 2
+        cdir = discovered[crate_name]["dir"]
+        try:
+            entry = append_revision_to_lockfile(
+                ws_dir / "Scales.lock",
+                crate_name,
+                cdir,  # type: ignore[arg-type]
+                reason,
+                audit_receipt_path=receipt_p,
+            )
+        except ValueError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
+        if as_json:
+            print(json.dumps(entry, indent=2))
+        else:
+            print(
+                f"{APP_NAME}: recorded revision seq={entry['seq']} for {crate_name} "
+                f"(new_contract_hash={str(entry['new_contract_hash'])[:16]}...)"
+            )
+        return 0
+    if sub == "init-governance":
+        owner = "@security-reviewers"
+        ws_dir = Path.cwd()
+        write_files = False
+        force_write = False
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--owner" and idx + 1 < len(args):
+                owner = args[idx + 1]
+                idx += 2
+            elif tok == "--workspace" and idx + 1 < len(args):
+                ws_dir = Path(args[idx + 1])
+                idx += 2
+            elif tok == "--write":
+                write_files = True
+                idx += 1
+            elif tok == "--force":
+                force_write = True
+                idx += 1
+            else:
+                sys.stderr.write(f"{APP_NAME} init-governance: unknown option {tok!r}\n")
+                return 2
+        templates = generate_governance_templates(owner_handle=owner)
+        if write_files:
+            for rel, content in templates.items():
+                dest_p = ws_dir / rel
+                path_err = _validate_safe_output_path(dest_p, workspace_root=ws_dir)
+                if path_err:
+                    sys.stderr.write(path_err + "\n")
+                    return 2
+                if dest_p.exists() and not force_write:
+                    sys.stderr.write(
+                        f"{APP_NAME} init-governance: refusing to overwrite existing {dest_p} (pass --force to overwrite)\n"
+                    )
+                    return 1
+                dest_p.parent.mkdir(parents=True, exist_ok=True)
+                dest_p.write_text(content, encoding="utf-8", newline="\n")
+                print(f"{APP_NAME}: wrote {rel}")
+        else:
+            for rel, content in templates.items():
+                print(f"=== {rel} ===\n{content}")
+        return 0
+    if sub == "import-zip":
+        if len(args) != 3:
+            sys.stderr.write(f"Usage: {APP_NAME} import-zip <archive.zip> <dest_dir>\n")
+            return 2
+        try:
+            summary = validate_and_extract_package_zip(Path(args[1]), Path(args[2]))
+        except (OSError, ValueError, TypeError, zipfile.BadZipFile, zlib.error) as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
+        print(json.dumps(summary, indent=2))
+        return 0
     if sub == "verify-gates":
         as_json = False
         for tok in args[1:]:
@@ -787,7 +1486,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{APP_NAME} verify-gates: {passed_n}/{len(checks)} security checks passed")
         return 0 if all_ok else 1
     if sub == "audit":
-        return subprocess.run([sys.executable, "-m", "sdcs_ext.cli"] + args[1:], check=False).returncode
+        return _run_sdcs_ext_module("sdcs_ext.cli", args[1:])
     if sub == "lemmas":
         query = ""
         ws_dir = Path.cwd()
@@ -896,13 +1595,36 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{APP_NAME}: removed {n} cache entries from {get_cache_dir()}")
         return 0
     if sub in ("fetch", "vendor"):
-        if len(args) < 3 or len(args) > 4:
-            sys.stderr.write(f"Usage: {APP_NAME} {sub} <https_url> <sha40> [tree_hash]\n")
+        fetch_offline = False
+        pos_args: list[str] = []
+        for tok in args[1:]:
+            if tok in ("--frozen", "--offline"):
+                fetch_offline = True
+            elif tok.startswith("-"):
+                sys.stderr.write(f"{APP_NAME} {sub}: unknown option {tok!r}\n")
+                return 2
+            else:
+                pos_args.append(tok)
+        if len(pos_args) < 2 or len(pos_args) > 3:
+            sys.stderr.write(f"Usage: {APP_NAME} {sub} <https_url> <sha40> [tree_hash] [--frozen]\n")
             return 2
         dest = Path("vendor") if sub == "vendor" else ensure_cache_dir() / "git"
-        tree_hash = args[3] if len(args) == 4 else None
-        fetch_git_rev(args[1], args[2], dest, expected_tree_hash=tree_hash)
-        print(f"{APP_NAME}: fetched {args[2]} into {dest}")
+        tree_hash = pos_args[2] if len(pos_args) == 3 else None
+        prev_off = os.environ.get("SCALES_OFFLINE")
+        if fetch_offline:
+            os.environ["SCALES_OFFLINE"] = "1"
+        try:
+            fetch_git_rev(pos_args[0], pos_args[1], dest, expected_tree_hash=tree_hash)
+        except (OSError, ValueError, RuntimeError) as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
+        finally:
+            if fetch_offline:
+                if prev_off is None:
+                    os.environ.pop("SCALES_OFFLINE", None)
+                else:
+                    os.environ["SCALES_OFFLINE"] = prev_off
+        print(f"{APP_NAME}: fetched {pos_args[1]} into {dest}")
         return 0
 
     memory_budget_gb = DEFAULT_MEMORY_BUDGET_GB
@@ -910,6 +1632,9 @@ def main(argv: list[str] | None = None) -> int:
     stage1 = False
     unproved_safe = False
     show_io = False
+    locked = False
+    frozen = False
+    jobs = 1
     clean_rest: list[str] = []
     i = 1
     while i < len(args):
@@ -922,6 +1647,37 @@ def main(argv: list[str] | None = None) -> int:
             i += 1
         elif tok == "--unproved-safe":
             unproved_safe = True
+            i += 1
+        elif tok == "--locked":
+            locked = True
+            i += 1
+        elif tok == "--frozen":
+            frozen = True
+            locked = True
+            i += 1
+        elif tok in ("--jobs", "-j"):
+            if i + 1 >= len(args):
+                sys.stderr.write(f"{APP_NAME}: {tok} requires a positive integer\n")
+                return 2
+            try:
+                jobs = int(args[i + 1])
+            except ValueError:
+                sys.stderr.write(f"{APP_NAME}: invalid {tok} value: {args[i + 1]!r}\n")
+                return 2
+            if jobs < 1:
+                sys.stderr.write(f"{APP_NAME}: {tok} must be >= 1, got {jobs}\n")
+                return 2
+            i += 2
+        elif tok.startswith("--jobs="):
+            raw_j = tok.split("=", 1)[1]
+            try:
+                jobs = int(raw_j)
+            except ValueError:
+                sys.stderr.write(f"{APP_NAME}: invalid --jobs value: {raw_j!r}\n")
+                return 2
+            if jobs < 1:
+                sys.stderr.write(f"{APP_NAME}: --jobs must be >= 1, got {jobs}\n")
+                return 2
             i += 1
         elif tok == "--io" and sub == "tree":
             show_io = True
@@ -948,44 +1704,60 @@ def main(argv: list[str] | None = None) -> int:
             clean_rest.append(tok)
             i += 1
 
-    core_bin = os.environ.get("SCALES_CORE_BIN", "/root/src/scales/core/build/scales_core")
-    if sub in ("run", "prove") and clean_rest and clean_rest[0].endswith((".rt", ".rs")):
-        scratch = prepare_single_file_scratch(Path(clean_rest[0]))
-        try:
-            rc = run_core_and_execute(
-                core_bin,
-                [sub] + clean_rest[1:],
-                workspace_dir=scratch,
-                memory_budget_gb=memory_budget_gb,
-                stage1=stage1,
-                unproved_safe=unproved_safe,
-            )
-            if rc != 0:
-                return rc
-            return _run_strict_core(scratch) if (sub == "prove" and strict_core) else 0
-        finally:
-            shutil.rmtree(scratch, ignore_errors=True)
+    prev_offline = os.environ.get("SCALES_OFFLINE")
+    if frozen:
+        os.environ["SCALES_OFFLINE"] = "1"
+    try:
+        core_bin = os.environ.get("SCALES_CORE_BIN", "/root/src/scales/core/build/scales_core")
+        if sub in ("run", "prove") and clean_rest and clean_rest[0].endswith((".rt", ".rs")):
+            scratch = prepare_single_file_scratch(Path(clean_rest[0]))
+            try:
+                rc = run_core_and_execute(
+                    core_bin,
+                    [sub] + clean_rest[1:],
+                    workspace_dir=scratch,
+                    memory_budget_gb=memory_budget_gb,
+                    stage1=stage1,
+                    unproved_safe=unproved_safe,
+                    locked=locked,
+                    frozen=frozen,
+                    jobs=jobs,
+                )
+                if rc != 0:
+                    return rc
+                return _run_strict_core(scratch) if (sub == "prove" and strict_core) else 0
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
 
-    rc = run_core_and_execute(
-        core_bin,
-        [sub] + clean_rest,
-        plan_only=(sub == "plan"),
-        memory_budget_gb=memory_budget_gb,
-        stage1=stage1,
-        unproved_safe=unproved_safe,
-    )
-    if rc != 0:
-        return rc
-    if sub == "tree" and show_io:
-        discovered = discover_workspace_crates(Path.cwd())
-        for cname in sorted(discovered):
-            croot = str(discovered[cname].get("root", "")) or None
-            fns = scan_unconfined_fns(discovered[cname]["dir"], root_rel=croot)  # type: ignore[arg-type]
-            tag = ", ".join(fns) if fns else "PURE (0 unconfined)"
-            print(f"[IO_SURFACE] {cname}: {tag}")
-    if sub == "prove" and strict_core:
-        return _run_strict_core(Path.cwd())
-    return 0
+        rc = run_core_and_execute(
+            core_bin,
+            [sub] + clean_rest,
+            plan_only=(sub == "plan"),
+            memory_budget_gb=memory_budget_gb,
+            stage1=stage1,
+            unproved_safe=unproved_safe,
+            locked=locked,
+            frozen=frozen,
+            jobs=jobs,
+        )
+        if rc != 0:
+            return rc
+        if sub == "tree" and show_io:
+            discovered = discover_workspace_crates(Path.cwd())
+            for cname in sorted(discovered):
+                croot = str(discovered[cname].get("root", "")) or None
+                fns = scan_unconfined_fns(discovered[cname]["dir"], root_rel=croot)  # type: ignore[arg-type]
+                tag = ", ".join(fns) if fns else "PURE (0 unconfined)"
+                print(f"[IO_SURFACE] {cname}: {tag}")
+        if sub == "prove" and strict_core:
+            return _run_strict_core(Path.cwd())
+        return 0
+    finally:
+        if frozen:
+            if prev_offline is None:
+                os.environ.pop("SCALES_OFFLINE", None)
+            else:
+                os.environ["SCALES_OFFLINE"] = prev_offline
 
 
 if __name__ == "__main__":

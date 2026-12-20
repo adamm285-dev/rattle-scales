@@ -331,19 +331,22 @@ def test_bug1_url_option_injection_git_exclusion_and_atomic_cleanup(tmp_path: Pa
     (repo / ".git" / "HEAD").write_text("changed-git-metadata", encoding="utf-8")
     assert hash_tree(repo) == h1
 
-    # Atomic cleanup on failed checkout: dest must NOT exist and no .tmp_ dir left behind
+    # Atomic cleanup on failed zero-checkout export: dest must NOT exist and no .tmp_/.bare_ dir left behind
     store = tmp_path / "store"
     calls: list[list[str]] = []
 
-    def fail_on_checkout(cmd: list[str], cwd=None) -> int:
+    def fail_on_export(cmd: list[str], cwd=None) -> int:
         calls.append(cmd)
-        return 0 if "clone" in cmd else 1
+        if "init" in cmd or "fetch" in cmd or "rev-parse" in cmd:
+            return 0
+        return 1
 
-    with pytest.raises(RuntimeError, match="git checkout failed"):
-        fetch_git_rev("https://github.com/example/r.git", sha, store, run_fn=fail_on_checkout)
+    with pytest.raises(RuntimeError, match="git zero-checkout export failed"):
+        fetch_git_rev("https://github.com/example/r.git", sha, store, run_fn=fail_on_export)
     assert not (store / sha).exists()
     assert list(store.iterdir()) == []
-    assert "--" in calls[0] and "protocol.file.allow=never" in calls[0]
+    assert "--bare" in calls[0] and "--template=" in calls[0]
+    assert "--" in calls[1] and "protocol.file.allow=never" in calls[1]
 
 
 def test_bug2_and_6_docker_mount_prelude_import_and_single_file_scratch(tmp_path: Path) -> None:
@@ -610,7 +613,7 @@ def test_wave2_kill_all_9_surviving_wave1_guard_mutants(tmp_path: Path, monkeypa
     store = tmp_path / "git_store"
     cached_no_git = store / sha
     cached_no_git.mkdir(parents=True)
-    with pytest.raises(RuntimeError, match="missing .git"):
+    with pytest.raises(RuntimeError, match="missing export receipt or \\.git metadata"):
         ros.fetch_git_rev("https://github.com/example/r.git", sha, store)
     (cached_no_git / ".git").mkdir()
     monkeypatch.setattr(
@@ -1258,15 +1261,15 @@ def test_v021_lexer_anticheat_cache_hardening_and_directional_diff(tmp_path: Pat
     )
     from sdcs_ext.red_audit import DIRECTIONAL_DIFF_AXES
 
-    # 1. All 14 offline security gate checks pass via API and `scales verify-gates --json`
+    # 1. All 16 offline security gate checks pass via API and `scales verify-gates --json`
     gate_results = verify_security_gates()
-    assert len(gate_results) == 14
+    assert len(gate_results) == 16
     assert all(bool(item["passed"]) for item in gate_results), gate_results
     capsys.readouterr()
     assert cli_main(["verify-gates", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["passed"] is True
-    assert len(payload["checks"]) == 14
+    assert len(payload["checks"]) == 16
     assert cli_main(["verify-gates", "--bogus"]) == 2
 
     # 2. Live preflight blocks #[path = ...], include!, #![dialect(Rust)], and U+202E even with NO Scales.lock
@@ -1680,7 +1683,11 @@ def test_wave1_claude_audit_regressions(tmp_path: Path, monkeypatch) -> None:
 
     import pytest
 
-    from runner.cli import _resolve_live_toolchain_sha256, _run_strict_core, execute_plan
+    from runner.cli import (
+        _resolve_live_toolchain_sha256,
+        _run_strict_core,
+        execute_plan,
+    )
     from runner.os_layer import cache_gc, ensure_cache_dir, resolve_system_binary
     from runner.workspace_intel import (
         UNCONFINED_RS_ROOT_SENTINEL,

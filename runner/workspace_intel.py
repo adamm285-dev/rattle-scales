@@ -5,16 +5,20 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tomllib
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-
-import tomllib
 
 from runner.os_layer import (
     APP_NAME,
     SAFE_CRATE_RE,
     _is_symlink_or_junction,
+    audit_remote_manifest_isolation,
+    export_receipt_path,
+    is_pinned_sha40,
+    parse_git_ls_tree_z,
+    validate_git_url,
     walk_workspace_files,
 )
 
@@ -685,6 +689,115 @@ def _strip_rt_comments_and_strings(text: str) -> str:
     return cleaned
 
 
+def _strip_rt_comments_preserve_strings(text: str) -> str:
+    """Strip `//` and nested `/* ... */` comments while preserving string, byte, raw-string, and char literals verbatim."""
+    n = len(text)
+    out: list[str] = []
+    i = 0
+    while i < n:
+        ch = text[i]
+        # Line comment //
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            out.append(" ")
+            continue
+        # Nested block comment /* ... */
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == "\n":
+                        out.append("\n")
+                    i += 1
+            out.append(" ")
+            continue
+        # Raw string r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix_len = 0
+        if ch == "r" and (i == 0 or not _is_ident_char(text[i - 1])):
+            raw_prefix_len = 1
+        elif ch in ("b", "c") and i + 1 < n and text[i + 1] == "r" and (i == 0 or not _is_ident_char(text[i - 1])):
+            raw_prefix_len = 2
+        if raw_prefix_len:
+            j = i + raw_prefix_len
+            hashes = 0
+            while j < n and text[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and text[j] == '"':
+                close_seq = '"' + ("#" * hashes)
+                end_pos = text.find(close_seq, j + 1)
+                if end_pos == -1:
+                    out.append(text[i:])
+                    i = n
+                else:
+                    out.append(text[i : end_pos + len(close_seq)])
+                    i = end_pos + len(close_seq)
+                continue
+        # Normal / byte / c-string literal "...", b"...", c"..."
+        if ch == '"' or (
+            ch in ("b", "c") and i + 1 < n and text[i + 1] == '"' and (i == 0 or not _is_ident_char(text[i - 1]))
+        ):
+            start = i
+            if ch != '"':
+                i += 1
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                c = text[i]
+                i += 1
+                if c == '"':
+                    break
+            out.append(text[start:i])
+            continue
+        # Char / byte-char literal `'a'`, `'\''`, `b'/'`
+        if ch == "'" or (
+            ch == "b" and i + 1 < n and text[i + 1] == "'" and (i == 0 or not _is_ident_char(text[i - 1]))
+        ):
+            quote_pos = i + 1 if ch == "b" else i
+            if (
+                quote_pos + 2 < n
+                and text[quote_pos + 1] != "\\"
+                and text[quote_pos + 1] != "'"
+                and text[quote_pos + 1] != "\n"
+                and text[quote_pos + 2] == "'"
+            ):
+                out.append(text[i : quote_pos + 3])
+                i = quote_pos + 3
+                continue
+            if quote_pos + 2 < n and text[quote_pos + 1] == "\\":
+                esc_ch = text[quote_pos + 2]
+                if quote_pos + 3 < n and text[quote_pos + 3] == "'":
+                    out.append(text[i : quote_pos + 4])
+                    i = quote_pos + 4
+                    continue
+                if esc_ch == "x" and quote_pos + 5 < n and text[quote_pos + 5] == "'":
+                    out.append(text[i : quote_pos + 6])
+                    i = quote_pos + 6
+                    continue
+                if esc_ch == "u" and quote_pos + 3 < n and text[quote_pos + 3] == "{":
+                    k = quote_pos + 4
+                    while k < n and text[k] in "0123456789abcdefABCDEF_":
+                        k += 1
+                    if k + 1 < n and text[k] == "}" and text[k + 1] == "'":
+                        out.append(text[i : k + 2])
+                        i = k + 2
+                        continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _normalize_attr_inner(inner: str) -> str:
     compact = re.sub(r"\s+", " ", inner).strip()
     return re.sub(r"\s*::\s*", "::", compact)
@@ -982,6 +1095,22 @@ def _extract_path_deps(dep_table: object) -> dict[str, str]:
     return deps
 
 
+def _find_inline_deps_owner_index(text: str, crate_count: int) -> int:
+    """Match core/src/main.rt: root `[dependencies]` attaches to the immediately preceding `[[crate]]`."""
+    if crate_count <= 0:
+        return 0
+    seen_crates = 0
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line == "[[crate]]":
+            seen_crates += 1
+        elif line == "[dependencies]":
+            return min(max(0, seen_crates - 1), crate_count - 1) if seen_crates > 0 else crate_count - 1
+    return crate_count - 1
+
+
 def _parse_scales_manifest(manifest_path: Path) -> dict[str, object]:
     """Parse [package], [build], [dependencies], [workspace.dependencies], and [[crate]] via stdlib tomllib."""
     text = _read_bounded_text(manifest_path)
@@ -993,10 +1122,13 @@ def _parse_scales_manifest(manifest_path: Path) -> dict[str, object]:
     pkg = data.get("package") if isinstance(data.get("package"), dict) else {}
     bld = data.get("build") if isinstance(data.get("build"), dict) else {}
     ws_sec = data.get("workspace") if isinstance(data.get("workspace"), dict) else {}
-    deps = _extract_path_deps(data.get("dependencies"))
-    ws_deps = _extract_path_deps(ws_sec.get("dependencies"))
+    raw_root_deps = data.get("dependencies") if isinstance(data.get("dependencies"), dict) else {}
+    raw_ws_deps = ws_sec.get("dependencies") if isinstance(ws_sec.get("dependencies"), dict) else {}
+    deps = _extract_path_deps(raw_root_deps)
+    ws_deps = _extract_path_deps(raw_ws_deps)
     for k, v in ws_deps.items():
         deps.setdefault(k, v)
+    all_root_dep_keys = sorted({str(k) for k in raw_root_deps} | {str(k) for k in raw_ws_deps})
 
     pkg_name = str(pkg.get("name", "")) if isinstance(pkg.get("name"), str) else ""
     pkg_kind = str(pkg.get("kind", "")).strip().lower() if isinstance(pkg.get("kind"), str) else ""
@@ -1011,6 +1143,11 @@ def _parse_scales_manifest(manifest_path: Path) -> dict[str, object]:
         for item in raw_crates:
             if isinstance(item, dict) and isinstance(item.get("name"), str):
                 c_deps = _extract_path_deps(item.get("dependencies"))
+                c_dep_keys = (
+                    [str(k) for k in item["dependencies"]]
+                    if isinstance(item.get("dependencies"), dict)
+                    else []
+                )
                 c_dep_list = item.get("deps") if isinstance(item.get("deps"), list) else []
                 c_kind = str(item.get("kind", "")).strip().lower() if isinstance(item.get("kind"), str) else ""
                 default_c_root = "src/main.rt" if c_kind == "bin" else "src/lib.rt"
@@ -1018,10 +1155,25 @@ def _parse_scales_manifest(manifest_path: Path) -> dict[str, object]:
                     {
                         "name": str(item["name"]),
                         "root": str(item.get("root", default_c_root)) if isinstance(item.get("root"), str) else default_c_root,
-                        "deps": [str(d) for d in c_dep_list if isinstance(d, str)],
+                        "deps": sorted({str(d) for d in c_dep_list if isinstance(d, str)} | set(c_dep_keys)),
                         "dep_paths": c_deps,
                     }
                 )
+        # Match core/src/main.rt:796-815 where top-level `[dependencies]` attaches to the immediately preceding `[[crate]]`
+        if inline_crates and (all_root_dep_keys or deps):
+            owner_idx = _find_inline_deps_owner_index(text, len(inline_crates))
+            owner = inline_crates[owner_idx]
+            owner_deps: list[str] = list(owner["deps"])  # type: ignore[arg-type]
+            owner_dep_paths: dict[str, str] = dict(owner["dep_paths"])  # type: ignore[arg-type]
+            for dk in all_root_dep_keys:
+                if dk not in owner_deps:
+                    owner_deps.append(dk)
+            for dk, dv in deps.items():
+                owner_dep_paths.setdefault(dk, dv)
+                if dk not in owner_deps:
+                    owner_deps.append(dk)
+            owner["deps"] = sorted(set(owner_deps))
+            owner["dep_paths"] = owner_dep_paths
 
     return {
         "name": pkg_name,
@@ -1043,23 +1195,23 @@ def _discover_workspace_crates_checked(
     visited_dirs: set[Path] = set()
     dir_to_name: dict[Path, str] = {}
 
-    if workspace_dir.is_symlink():
+    if _is_symlink_or_junction(workspace_dir):
         return {}, [f"{APP_NAME}: refusing symlink workspace directory: {workspace_dir}"]
 
     root_manifest = workspace_dir / "Scales.toml"
-    if root_manifest.is_symlink():
+    if _is_symlink_or_junction(root_manifest):
         return {}, [f"{APP_NAME}: refusing symlink manifest: {root_manifest}"]
     if root_manifest.is_file():
         # Authoritative root manifest: never let arbitrary unreferenced subdirs shadow workspace crates
         queue.append(workspace_dir)
     else:
         for _, path in walk_workspace_files(workspace_dir):
-            if path.name == "Scales.toml":
+            if path.name.lower() == "scales.toml":
                 queue.append(path.parent)
 
     while queue:
         cdir = queue.popleft()
-        if cdir.is_symlink():
+        if _is_symlink_or_junction(cdir):
             errors.append(f"{APP_NAME}: refusing symlink crate directory: {cdir}")
             continue
         try:
@@ -1069,7 +1221,7 @@ def _discover_workspace_crates_checked(
         if resolved in visited_dirs:
             continue
         manifest = cdir / "Scales.toml"
-        if manifest.is_symlink():
+        if _is_symlink_or_junction(manifest):
             errors.append(f"{APP_NAME}: refusing symlink manifest: {manifest}")
             continue
         if not manifest.is_file():
@@ -1101,12 +1253,33 @@ def _discover_workspace_crates_checked(
                         if norm_root.startswith(prefix):
                             c_root = norm_root[len(prefix) :]
                 dep_paths_map: dict[str, str] = dict(item["dep_paths"])  # type: ignore[arg-type]
+                dep_resolved: dict[str, Path] = {}
+                for dep_alias, rel_dep in dep_paths_map.items():
+                    dep_dir = _resolve_relative_no_symlink(cdir, rel_dep)
+                    if dep_dir is None:
+                        errors.append(
+                            f"{APP_NAME}: refusing unsafe or symlinked dependency path {rel_dep!r} in crate {cname!r}"
+                        )
+                        continue
+                    if dep_dir.is_dir():
+                        try:
+                            dep_resolved[dep_alias] = dep_dir.resolve()
+                        except OSError:
+                            pass
+                try:
+                    c_sub_res = c_sub.resolve()
+                    if c_sub_res != resolved:
+                        dir_to_name[c_sub_res] = cname
+                except OSError:
+                    pass
                 crates[cname] = {
                     "name": cname,
                     "dir": c_sub,
+                    "manifest_path": manifest,
                     "root": c_root,
                     "deps": sorted(set(list(item["deps"]) + list(dep_paths_map.keys()))),  # type: ignore[arg-type]
                     "dep_paths": dep_paths_map,
+                    "dep_resolved_dirs": dep_resolved,
                 }
             continue
 
@@ -1121,6 +1294,7 @@ def _discover_workspace_crates_checked(
         crates[cname] = {
             "name": cname,
             "dir": cdir,
+            "manifest_path": manifest,
             "root": parsed["root"],
             "deps": sorted(deps_map.keys()),
             "dep_paths": deps_map,
@@ -1140,18 +1314,23 @@ def _discover_workspace_crates_checked(
                 if dep_resolved not in visited_dirs:
                     queue.append(dep_dir)
 
-    # Resolve aliased path dependencies to their actual target crate names
+    # Resolve aliased path dependencies to their actual target crate names while keeping alias->target map
     for info in crates.values():
         resolved_dirs = info.get("dep_resolved_dirs")
+        alias_map: dict[str, str] = {}
         if isinstance(resolved_dirs, dict) and resolved_dirs:
             actual_deps: set[str] = set()
             for dep_alias in info["deps"]:  # type: ignore[union-attr]
                 target_dir = resolved_dirs.get(dep_alias)
                 if isinstance(target_dir, Path) and target_dir in dir_to_name:
-                    actual_deps.add(dir_to_name[target_dir])
+                    target_name = dir_to_name[target_dir]
+                    actual_deps.add(target_name)
+                    alias_map[str(dep_alias)] = target_name
                 else:
                     actual_deps.add(str(dep_alias))
+                    alias_map[str(dep_alias)] = str(dep_alias)
             info["deps"] = sorted(actual_deps)
+        info["dep_aliases"] = alias_map
         info.pop("dep_resolved_dirs", None)
 
     return crates, errors
@@ -1286,6 +1465,7 @@ def parse_lockfile_security(lock_path: Path) -> dict[str, object]:
 
     rattle_sha = _read_pin("rattle_toolchain_sha256")
     logic_sha = _read_pin("checked_logic_sha256")
+    antt_core_sha = _read_pin("antt_core_sha256")
 
     crates: dict[str, dict[str, object]] = {}
     raw_crates = data.get("crate")
@@ -1315,7 +1495,15 @@ def parse_lockfile_security(lock_path: Path) -> dict[str, object]:
                     errors.append(f"{APP_NAME}: malformed unconfined_fns for crate {cname!r} in Scales.lock")
                 else:
                     unconfined_val = sorted(set(unconfined_raw))
-            crates[cname] = {"name": cname, "path": cpath_raw, "unconfined_fns": unconfined_val}
+            rev_val = entry.get("rev") if isinstance(entry.get("rev"), str) else None
+            tree_hash_val = entry.get("tree_hash") if isinstance(entry.get("tree_hash"), str) else None
+            crates[cname] = {
+                "name": cname,
+                "path": cpath_raw,
+                "unconfined_fns": unconfined_val,
+                "rev": rev_val,
+                "tree_hash": tree_hash_val,
+            }
 
     axiom_hashes: dict[str, str] = {}
     raw_ax_map = data.get("allowed_axiom_hashes")
@@ -1347,6 +1535,7 @@ def parse_lockfile_security(lock_path: Path) -> dict[str, object]:
     return {
         "rattle_toolchain_sha256": rattle_sha,
         "checked_logic_sha256": logic_sha,
+        "antt_core_sha256": antt_core_sha,
         "crates": crates,
         "axiom_hashes": axiom_hashes,
         "errors": errors,
@@ -1450,6 +1639,39 @@ def audit_verdict_axioms_files(workspace_dir: Path, stale_grace_seconds: float =
     return errors
 
 
+def collect_verdict_axioms_observed(workspace_dir: Path) -> tuple[list[dict[str, str]], list[str]]:
+    """Collect all axioms declared in build/*.axioms files alongside any read/parse/symlink errors."""
+    build_dir = workspace_dir / "build"
+    if _is_symlink_or_junction(build_dir):
+        return [], [f"{APP_NAME}: refusing symlink or junction build directory: {build_dir}"]
+    if not build_dir.is_dir():
+        return [], []
+    observed: list[dict[str, str]] = []
+    errors: list[str] = []
+    for ax_file in sorted(build_dir.glob("*.axioms")):
+        if _is_symlink_or_junction(ax_file):
+            errors.append(f"{APP_NAME}: refusing symlink verdict axioms file: {ax_file}")
+            continue
+        if not ax_file.is_file():
+            continue
+        try:
+            raw_text = _read_bounded_text(ax_file)
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+            continue
+        parsed_entries, parse_errs = parse_verdict_axioms_structured(raw_text, source_label=str(ax_file))
+        errors.extend(parse_errs)
+        for item in parsed_entries:
+            observed.append(
+                {
+                    "file": ax_file.name,
+                    "name": item["name"],
+                    "statement_sha256": item["statement_sha256"],
+                }
+            )
+    return observed, errors
+
+
 def detect_narrow_integer_types(workspace_dir: Path) -> list[str]:
     """Return sorted narrow integer types (u8/u16/i8/i16) used in workspace .rt/.rs files."""
     if not workspace_dir.is_dir() or workspace_dir.is_symlink():
@@ -1475,14 +1697,35 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def verify_verdict_binary_identity(workspace_dir: Path) -> str | None:
+    """If both build/<bin> and build/<bin>.verdict exist, verify streaming SHA-256 equality and reject symlinks."""
+    build_dir = workspace_dir / "build"
+    if _is_symlink_or_junction(build_dir):
+        return f"{APP_NAME}: refusing symlink or junction build directory: {build_dir}"
+    if not build_dir.is_dir():
+        return None
+    for vp in sorted(build_dir.glob("*.verdict")):
+        if _is_symlink_or_junction(vp):
+            return f"{APP_NAME}: refusing symlink verdict artifact: {vp}"
+        if not vp.is_file():
+            continue
+        bin_path = vp.with_suffix("")
+        if _is_symlink_or_junction(bin_path):
+            return f"{APP_NAME}: refusing symlink binary artifact: {bin_path}"
+        if bin_path.is_file() and compute_file_sha256(vp) != compute_file_sha256(bin_path):
+            return f"{APP_NAME}: binary-to-verdict mismatch: {bin_path} != {vp}"
+    return None
+
+
 def verify_lockfile_toolchain(
     workspace_dir: Path,
     actual_rattle_sha256: str | None = None,
     actual_logic_sha256: str | None = None,
     *,
+    actual_antt_core_sha256: str | None = None,
     lock_meta: dict[str, object] | None = None,
 ) -> list[str]:
-    """Fail closed if Scales.lock is malformed or pins rattle_toolchain_sha256/checked_logic_sha256 and live hash mismatches."""
+    """Fail closed if Scales.lock is malformed or pins rattle/checked_logic/antt_core SHA-256 and live hash mismatches."""
     if lock_meta is None:
         lock_path = workspace_dir / "Scales.lock"
         if not lock_path.exists() and not lock_path.is_symlink():
@@ -1520,6 +1763,21 @@ def verify_lockfile_toolchain(
             elif effective_l != pinned_l:
                 errors.append(
                     f"{APP_NAME}: checked-logic drift! Scales.lock pins checked_logic_sha256={pinned_l}, got {effective_l}"
+                )
+    pinned_antt = meta.get("antt_core_sha256")
+    if pinned_antt is not None:
+        pinned_a = str(pinned_antt)
+        if not SHA64_RE.match(pinned_a):
+            errors.append(f"{APP_NAME}: malformed antt_core_sha256 in Scales.lock: {pinned_a!r}")
+        else:
+            effective_a = (actual_antt_core_sha256 or "").strip().lower()
+            if not effective_a:
+                errors.append(
+                    f"{APP_NAME}: Scales.lock pins antt_core_sha256={pinned_a}, but live antt-core hash could not be resolved"
+                )
+            elif effective_a != pinned_a:
+                errors.append(
+                    f"{APP_NAME}: antt-core drift! Scales.lock pins antt_core_sha256={pinned_a}, got {effective_a}"
                 )
     return errors
 
@@ -1597,8 +1855,230 @@ def verify_lockfile_unconfined(
     return errors
 
 
+def classify_crate_origin(workspace_dir: Path, crate_dir: Path) -> str:
+    """Classify a crate directory as 'remote' (under vendor/ or carrying a remote export receipt on itself/ancestors) or 'local'."""
+    ws_res: Path | None = None
+    try:
+        ws_res = workspace_dir.resolve()
+        c_res = crate_dir.resolve()
+        vendor_res = (ws_res / "vendor").resolve()
+        if c_res == vendor_res or vendor_res in c_res.parents:
+            return "remote"
+    except OSError:
+        c_res = crate_dir
+    import json
+
+    cur = crate_dir
+    for _ in range(16):
+        if cur.parent == cur:
+            break
+        receipt = export_receipt_path(cur.parent, cur.name)
+        if receipt.is_file() and not _is_symlink_or_junction(receipt):
+            try:
+                data = json.loads(_read_bounded_text(receipt))
+                if isinstance(data, dict) and data.get("origin") == "remote":
+                    return "remote"
+            except (OSError, ValueError):
+                return "remote"
+        try:
+            if ws_res is not None and cur.resolve() == ws_res:
+                break
+        except OSError:
+            break
+        cur = cur.parent
+    return "local"
+
+
+def _iter_manifest_dep_tables(data: dict[str, object]) -> list[dict[str, object]]:
+    tables: list[dict[str, object]] = []
+    deps = data.get("dependencies")
+    if isinstance(deps, dict):
+        tables.append(deps)
+    ws_sec = data.get("workspace")
+    if isinstance(ws_sec, dict) and isinstance(ws_sec.get("dependencies"), dict):
+        tables.append(ws_sec["dependencies"])
+    raw_crates = data.get("crate")
+    if isinstance(raw_crates, list):
+        for item in raw_crates:
+            if isinstance(item, dict) and isinstance(item.get("dependencies"), dict):
+                tables.append(item["dependencies"])
+    return tables
+
+
+def _collect_workspace_manifest_paths(
+    workspace_dir: Path,
+    discovered: dict[str, dict[str, object]],
+) -> list[Path]:
+    """Return deduplicated manifest paths covering root Scales.toml (incl. [[crate]] subdirs) and every crate manifest."""
+    candidates: list[Path] = []
+    root_manifest = workspace_dir / "Scales.toml"
+    if root_manifest.is_file() and not _is_symlink_or_junction(root_manifest):
+        candidates.append(root_manifest)
+    for info in discovered.values():
+        mp = info.get("manifest_path")
+        if isinstance(mp, Path) and mp.is_file() and not _is_symlink_or_junction(mp):
+            candidates.append(mp)
+        cdir = info.get("dir")
+        if isinstance(cdir, Path):
+            cm = cdir / "Scales.toml"
+            if cm.is_file() and not _is_symlink_or_junction(cm):
+                candidates.append(cm)
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for p in candidates:
+        try:
+            key = p.resolve()
+        except OSError:
+            key = p
+        if key not in seen:
+            seen.add(key)
+            unique.append(p)
+    return unique
+
+
+def _audit_local_manifest_remote_deps(manifest_path: Path, errors: list[str]) -> None:
+    try:
+        data = tomllib.loads(_read_bounded_text(manifest_path))
+    except (OSError, ValueError, tomllib.TOMLDecodeError):
+        return
+    for tbl in _iter_manifest_dep_tables(data):
+        for dep_name, dep_val in tbl.items():
+            if not isinstance(dep_val, dict):
+                continue
+            has_remote = ("git" in dep_val) or ("url" in dep_val)
+            for url_key in ("git", "url"):
+                if url_key in dep_val:
+                    uval = dep_val[url_key]
+                    if not isinstance(uval, str):
+                        errors.append(
+                            f"{APP_NAME}: invalid non-string {url_key} for dependency {dep_name!r} in {manifest_path.name}"
+                        )
+                    else:
+                        try:
+                            validate_git_url(uval, allow_local=False)
+                        except ValueError:
+                            errors.append(
+                                f"{APP_NAME}: disallowed {url_key} URL {uval!r} for dependency {dep_name!r} "
+                                f"in {manifest_path.name} (only https:// allowed)"
+                            )
+            for float_key in ("branch", "tag"):
+                if float_key in dep_val:
+                    errors.append(
+                        f"{APP_NAME}: floating git {float_key} {dep_val[float_key]!r} rejected for dependency {dep_name!r} in {manifest_path.name}"
+                    )
+            if has_remote or "rev" in dep_val:
+                rval = dep_val.get("rev")
+                if not isinstance(rval, str) or not is_pinned_sha40(rval):
+                    errors.append(
+                        f"{APP_NAME}: floating/unpinned git rev {rval!r} for dependency {dep_name!r} in {manifest_path.name}"
+                    )
+
+
+def verify_origin_isolation(workspace_dir: Path, discovered: dict[str, dict[str, object]] | None = None) -> list[str]:
+    """Block remote/vendored crates from declaring local `path`/`file://` deps and reject non-https/floating git deps."""
+    errors: list[str] = []
+    if not workspace_dir.is_dir() or _is_symlink_or_junction(workspace_dir):
+        return errors
+    crates = discovered if discovered is not None else _discover_workspace_crates_checked(workspace_dir)[0]
+    audited_remote_dirs: set[Path] = set()
+    audited_local_manifests: set[Path] = set()
+    for info in crates.values():
+        cdir = info.get("dir")
+        if not isinstance(cdir, Path):
+            continue
+        origin = classify_crate_origin(workspace_dir, cdir)
+        if origin == "remote":
+            try:
+                res = cdir.resolve()
+            except OSError:
+                res = cdir
+            if res not in audited_remote_dirs:
+                audited_remote_dirs.add(res)
+                errors.extend(audit_remote_manifest_isolation(cdir))
+        else:
+            for cand in (info.get("manifest_path"), cdir / "Scales.toml"):
+                if isinstance(cand, Path) and cand.is_file() and not _is_symlink_or_junction(cand):
+                    try:
+                        mres = cand.resolve()
+                    except OSError:
+                        mres = cand
+                    if mres not in audited_local_manifests:
+                        audited_local_manifests.add(mres)
+                        _audit_local_manifest_remote_deps(cand, errors)
+    # Always audit root Scales.toml (e.g. [[crate]] subdirectory layouts where crates live under subdirs)
+    root_manifest = workspace_dir / "Scales.toml"
+    if root_manifest.is_file() and not _is_symlink_or_junction(root_manifest):
+        try:
+            rres = root_manifest.resolve()
+        except OSError:
+            rres = root_manifest
+        if rres not in audited_local_manifests:
+            audited_local_manifests.add(rres)
+            _audit_local_manifest_remote_deps(root_manifest, errors)
+    vendor_dir = workspace_dir / "vendor"
+    if vendor_dir.exists() or _is_symlink_or_junction(vendor_dir):
+        errors.extend(audit_remote_manifest_isolation(vendor_dir))
+    return errors
+
+
+def verify_locked_workspace(workspace_dir: Path) -> list[str]:
+    """Enforce --locked / --frozen: Scales.lock must exist, parse cleanly, pin all workspace crates AND all git deps (rev + tree_hash)."""
+    lock_path = workspace_dir / "Scales.lock"
+    if _is_symlink_or_junction(lock_path):
+        return [f"{APP_NAME}: --locked refusing symlink lockfile: {lock_path}"]
+    if not lock_path.is_file():
+        return [f"{APP_NAME}: --locked requires Scales.lock in {workspace_dir}"]
+    meta = parse_lockfile_security(lock_path)
+    errors: list[str] = list(meta.get("errors", []))  # type: ignore[arg-type]
+    if errors:
+        return errors
+    lock_crates: dict[str, dict[str, object]] = meta["crates"]  # type: ignore[assignment]
+    discovered, disc_errors = _discover_workspace_crates_checked(workspace_dir)
+    errors.extend(disc_errors)
+    missing = sorted(cname for cname in discovered if cname not in lock_crates)
+    if missing:
+        errors.append(
+            f"{APP_NAME}: --locked detected workspace crates missing from Scales.lock: {', '.join(missing)}"
+        )
+    # Require every declared git/url dependency across all workspace manifests (incl. root [[crate]] tables) to match Scales.lock
+    for mpath in _collect_workspace_manifest_paths(workspace_dir, discovered):
+        try:
+            mdata = tomllib.loads(_read_bounded_text(mpath))
+        except (OSError, ValueError, tomllib.TOMLDecodeError):
+            continue
+        for tbl in _iter_manifest_dep_tables(mdata):
+            for dep_name, dep_val in tbl.items():
+                if not isinstance(dep_val, dict):
+                    continue
+                if "git" in dep_val or "url" in dep_val:
+                    lentry = lock_crates.get(str(dep_name))
+                    if lentry is None:
+                        errors.append(
+                            f"{APP_NAME}: --locked detected remote git dependency {dep_name!r} missing from Scales.lock"
+                        )
+                        continue
+                    lrev = lentry.get("rev")
+                    lth = lentry.get("tree_hash")
+                    if not isinstance(lrev, str) or not is_pinned_sha40(lrev):
+                        errors.append(
+                            f"{APP_NAME}: --locked remote dependency {dep_name!r} missing 40-hex rev pin in Scales.lock"
+                        )
+                    else:
+                        mrev = dep_val.get("rev")
+                        if isinstance(mrev, str) and is_pinned_sha40(mrev) and lrev != mrev:
+                            errors.append(
+                                f"{APP_NAME}: --locked remote dependency {dep_name!r} rev drift: "
+                                f"manifest pins {mrev} vs Scales.lock {lrev}"
+                            )
+                    if not isinstance(lth, str) or not SHA64_RE.match(lth):
+                        errors.append(
+                            f"{APP_NAME}: --locked remote dependency {dep_name!r} missing 64-hex tree_hash pin in Scales.lock"
+                        )
+    return errors
+
+
 def verify_workspace_source_security(workspace_dir: Path) -> list[str]:
-    """Fail closed on #[path = ...], include!/include_str!/include_bytes!, #![dialect(Rust)], unsafe dep/root paths, or bidi/invisible Unicode."""
+    """Fail closed on #[path = ...], include!/include_str!/include_bytes!, #![dialect(Rust)], unsafe dep/root paths, Origin isolation, or bidi/invisible Unicode."""
     if not workspace_dir.exists() and not _is_symlink_or_junction(workspace_dir):
         return []
     if _is_symlink_or_junction(workspace_dir):
@@ -1618,6 +2098,8 @@ def verify_workspace_source_security(workspace_dir: Path) -> list[str]:
     for err in disc_errors:
         if "malformed TOML" not in err:
             _add_err(err)
+    for iso_err in verify_origin_isolation(workspace_dir, discovered=discovered):
+        _add_err(iso_err)
 
     targets: list[tuple[Path, str | None, bool]] = []
     discovered_subcrate_dirs: set[Path] = set()
@@ -1884,6 +2366,46 @@ def verify_security_gates() -> list[dict[str, object]]:
             "non_root_submodule_dialect_rust_benign",
             (fns14 == [] and errs14 == []),
             f"detected={fns14} errors={errs14}",
+        )
+
+        # 15. Zero-checkout git ls-tree -z rejects symlinks, submodules, case collisions, .git, and Windows device names
+        oid = "a" * 40
+        hostile_trees = [
+            f"120000 blob {oid}\tsrc/link.rt\x00".encode(),
+            f"160000 commit {oid}\tsubmod\x00".encode(),
+            f"100644 blob {oid}\tsrc/Lib.rt\x00100644 blob {oid}\tsrc/lib.rt\x00".encode(),
+            f"100644 blob {oid}\tsrc/NUL.rt\x00".encode(),
+            f"100644 blob {oid}\t.git/config\x00".encode(),
+        ]
+        rejected_count = 0
+        for raw_tree in hostile_trees:
+            try:
+                parse_git_ls_tree_z(raw_tree)
+            except ValueError:
+                rejected_count += 1
+        _record(
+            "zero_checkout_git_ls_tree_hostile_reject",
+            rejected_count == len(hostile_trees),
+            f"rejected={rejected_count}/{len(hostile_trees)}",
+        )
+
+        # 16. Remote-to-local Origin isolation blocks vendor/ remote dep from declaring local path or file:// dep
+        c16 = root / "c16_origin"
+        (c16 / "vendor" / "evil_dep").mkdir(parents=True)
+        (c16 / "vendor" / "evil_dep" / "Scales.toml").write_text(
+            '[package]\nname = "evil_dep"\nversion = "0.1.0"\n\n'
+            '[dependencies]\nlocal_leak = { path = "../../secret" }\nfile_leak = { git = "file:///etc/passwd" }\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        errs16 = verify_origin_isolation(c16)
+        _record(
+            "remote_to_local_origin_isolation",
+            (
+                any("local `path" in e for e in errs16)
+                and any("disallowed git URL" in e for e in errs16)
+            ),
+            f"errors={len(errs16)}",
         )
 
     return results

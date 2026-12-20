@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scales-rattle"
-version = "0.2.2"
+version = "0.3.0"
 description = "Verified package manager, multi-crate build planner, and adversarial spec auditor for Anthropic's Rattle"
 requires-python = ">=3.11"
 
