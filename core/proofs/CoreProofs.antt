@@ -14,6 +14,12 @@ get_elem_lt (_ ∷ xs) (suc k) x h =
     let ih = get_elem_lt xs k x h in
     grind_qf
 
+pub get_elem_ge_none : {A : Type 0} → (xs : List A) → (i : ℕ)
+    → length xs ≤ i → get_elem? xs i ≡ None
+get_elem_ge_none [] _ _ = refl
+get_elem_ge_none (_ ∷ _) zero h = grind_qf
+get_elem_ge_none (_ ∷ xs) (suc k) h = get_elem_ge_none xs k grind_qf
+
 pub list_ext : {A : Type 0} → (a b : List A)
     → length a ≡ length b
     → ((k : ℕ) → k < length a → get_elem? a k ≡ get_elem? b k) → a ≡ b

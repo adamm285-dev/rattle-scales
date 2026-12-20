@@ -9,6 +9,8 @@ from Rattle.scales_core.crate.given use
     bytes_eq-given,
     bytes_lt-given,
     is_safe_crate_name-given,
+    is_safe_rel_path-given,
+    check_crate_roots-given,
     push_bytes-given,
     check_unique_names-given,
     topo_sort_postorder-given,
@@ -27,6 +29,8 @@ from Rattle.scales_core.specs use
     bytes_in_list,
     is_safe_name_byte as spec_is_safe_name_byte,
     is_safe_crate_name as spec_is_safe_crate_name,
+    is_safe_path_byte as spec_is_safe_path_byte,
+    is_safe_rel_path as spec_is_safe_rel_path,
     is_proved_step_tag,
     every_proved_preceded_by_purge
 
@@ -50,9 +54,33 @@ is_safe_crate_name = record {
     loop-i = λ now.
         (now.i ≤ length now.name.now)
         × (0 < length now.name.now)
+        × ((b0 : ℕ) → get_elem? now.name.now 0 ≡ Some b0 → b0 ≢ 45)
         × ((k : ℕ) → (b : ℕ) → k < now.i → get_elem? now.name.now k ≡ Some b
             → spec_is_safe_name_byte b ≡ true);
     loop-i-measure = λ now. length now.name - now.i
+}
+
+abbrev pub is_safe_rel_path {𝓁} : is_safe_rel_path-given {𝓁, _}
+is_safe_rel_path = record {
+    loop-i = λ now.
+        (now.i ≤ now.n)
+        × (now.n ≡ length now.path.now)
+        × (0 < now.n)
+        × ((b0 : ℕ) → get_elem? now.path.now 0 ≡ Some b0 → (b0 ≢ 45) × (b0 ≢ 47))
+        × ((k : ℕ) → (b : ℕ) → k < now.i → get_elem? now.path.now k ≡ Some b
+            → spec_is_safe_path_byte b ≡ true)
+        × ((k : ℕ) → k < now.i → get_elem? now.path.now k ≡ Some 46
+            → get_elem? now.path.now (k + 1) ≢ Some 46);
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub check_crate_roots {𝓁} : check_crate_roots-given {𝓁, _}
+check_crate_roots = record {
+    loop-i = λ now.
+        (now.i ≤ length now.crates.now)
+        × ((k : ℕ) → (c : _) → k < now.i → get_elem? now.crates.now k ≡ Some c
+            → 0 < length c.root_path → spec_is_safe_rel_path c.root_path);
+    loop-i-measure = λ now. length now.crates - now.i
 }
 
 abbrev pub push_bytes {𝓁} : push_bytes-given {𝓁, _}

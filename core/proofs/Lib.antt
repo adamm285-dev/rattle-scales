@@ -9,11 +9,14 @@ from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], length, ref
 from native.List use get_elem?, take
 from Rattle.scales_core.types use PlanStep
 from Rattle.scales_core.crate.proofs.CoreProofs use
-    get_elem_lt, list_ext, append_nil, append_assoc, take_all, take_succ, len_snoc, get_snoc_lt, get_snoc_eq,
+    get_elem_lt, get_elem_ge_none, list_ext, append_nil, append_assoc, take_all, take_succ, len_snoc, get_snoc_lt, get_snoc_eq,
     get_set_ne, get_set_eq, ep_push_non_proved, ep_push_pair
 from Rattle.scales_core.crate.needs use
     bytes_eq-returns-goal,
     is_safe_crate_name-returns-goal,
+    is_safe_rel_path-loop-i-preserved-goal,
+    is_safe_rel_path-returns-goal,
+    check_crate_roots-returns-clause-ok-goal,
     push_bytes-loop-i-init-goal,
     push_bytes-loop-i-preserved-goal,
     push_bytes-returns-goal,
@@ -38,9 +41,46 @@ bytes_eq-returns known =
 pub is_safe_crate_name-returns {𝓁} : is_safe_crate_name-returns-goal {𝓁}
 is_safe_crate_name-returns known =
     (λ _. (known.loop-i.invariant.1,
+        known.loop-i.invariant.2,
         (λ k b hk.
             let hlt = get_elem_lt known.args.name.now k b hk
-            in known.loop-i.invariant.2 k b grind_qf hk)))
+            in known.loop-i.invariant.3 k b grind_qf hk)))
+
+pub is_safe_rel_path-loop-i-preserved {𝓁} : is_safe_rel_path-loop-i-preserved-goal {𝓁}
+is_safe_rel_path-loop-i-preserved known =
+    (grind_qf, grind_qf, grind_qf, known.loop-i.invariant.3,
+        (λ k b hk hget.
+            elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge k known.loop-i.i) [
+            | inl hlt ↦ known.loop-i.invariant.4 k b hlt hget
+            | inr hge ↦ grind_qf
+            ]),
+        (λ k hk hdot.
+            elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge k known.loop-i.i) [
+            | inl hlt ↦ known.loop-i.invariant.5 k hlt hdot
+            | inr hge ↦
+                elim (Rattle.scales_core.crate.proofs.CoreProofs.lt_or_ge (known.loop-i.i + 1) known.len-n.result) [
+                | inl hnext ↦ grind_qf
+                | inr hend ↦
+                    let hnone = get_elem_ge_none known.args.path.now (known.loop-i.i + 1) grind_qf in
+                    grind_qf
+                ]
+            ]))
+
+pub is_safe_rel_path-returns {𝓁} : is_safe_rel_path-returns-goal {𝓁}
+is_safe_rel_path-returns known =
+    (λ _. (grind_qf,
+        known.loop-i.invariant.3,
+        (λ k b hk.
+            let hlt = get_elem_lt known.args.path.now k b hk in
+            known.loop-i.invariant.4 k b grind_qf hk),
+        (λ k hk.
+            let hlt = get_elem_lt known.args.path.now k 46 hk in
+            known.loop-i.invariant.5 k grind_qf hk)))
+
+pub check_crate_roots-returns-clause-ok {𝓁} : check_crate_roots-returns-clause-ok-goal {𝓁}
+check_crate_roots-returns-clause-ok known =
+    λ _ i c hlt hc hlen.
+        known.loop-i.invariant.1 i c grind_qf hc hlen
 
 pub push_bytes-loop-i-init {𝓁} : push_bytes-loop-i-init-goal {𝓁}
 push_bytes-loop-i-init known =

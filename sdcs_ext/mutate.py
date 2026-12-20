@@ -2,30 +2,29 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
 
-from runner.cli import validate_cache_target
+from runner.cli import build_backend_cmd, safe_purge_cache, validate_cache_target
 
-MUTATION_RULES: list[tuple[str, str, str]] = [
-    ("flip_lt_to_le", " < ", " <= "),
-    ("flip_le_to_lt", " <= ", " < "),
-    ("flip_gt_to_ge", " > ", " >= "),
-    ("flip_ge_to_gt", " >= ", " > "),
-    ("flip_eq_to_ne", " == ", " != "),
-    ("flip_ne_to_eq", " != ", " == "),
-    ("flip_add_to_sub", " + ", " - "),
-    ("flip_sub_to_add", " - ", " + "),
-    ("flip_floor_to_ceil", "floor", "ceil"),
-    ("flip_ceil_to_floor", "ceil", "floor"),
+# Tuple: (rule_name, regex_pattern, replacement)
+MUTATION_RULES: list[tuple[str, re.Pattern[str], str]] = [
+    ("flip_lt_to_le", re.compile(r" < "), " <= "),
+    ("flip_le_to_lt", re.compile(r" <= "), " < "),
+    ("flip_gt_to_ge", re.compile(r" > "), " >= "),
+    ("flip_ge_to_gt", re.compile(r" >= "), " > "),
+    ("flip_eq_to_ne", re.compile(r" == "), " != "),
+    ("flip_ne_to_eq", re.compile(r" != "), " == "),
+    ("flip_add_to_sub", re.compile(r" \+ "), " - "),
+    ("flip_sub_to_add", re.compile(r" - "), " + "),
+    ("flip_floor_to_ceil", re.compile(r"\bfloor\b"), "ceil"),
+    ("flip_ceil_to_floor", re.compile(r"\bceil\b"), "floor"),
 ]
 
 SPEC_BLOCK_START_RE = re.compile(r"^\s*(?:requires|ensures|ghost)\b")
-STRING_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 
 @dataclass
@@ -58,23 +57,67 @@ def classify_antt_exit_code(exit_code: int | None) -> str:
     return "INVALID_MUTANT"
 
 
-def _strip_strings(line: str) -> str:
-    return STRING_LIT_RE.sub(lambda m: " " * len(m.group(0)), line)
+def _mask_comments_and_strings(lines: list[str]) -> list[str]:
+    """Replace /* ... */ block comments, // inline comments, and string literals with exact-length spaces."""
+    masked: list[str] = []
+    in_block = False
+    for line in lines:
+        out: list[str] = []
+        n = len(line)
+        i = 0
+        in_dq = False
+        esc = False
+        while i < n:
+            ch = line[i]
+            if in_block:
+                if i + 1 < n and ch == "*" and line[i + 1] == "/":
+                    out.extend((" ", " "))
+                    in_block = False
+                    i += 2
+                else:
+                    out.append(" ")
+                    i += 1
+            elif in_dq:
+                out.append(" ")
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == '"':
+                    in_dq = False
+                i += 1
+            else:
+                if i + 1 < n and ch == "/" and line[i + 1] == "*":
+                    out.extend((" ", " "))
+                    in_block = True
+                    i += 2
+                elif i + 1 < n and ch == "/" and line[i + 1] == "/":
+                    out.extend([" "] * (n - i))
+                    break
+                elif ch == '"':
+                    in_dq = True
+                    out.append(" ")
+                    i += 1
+                else:
+                    out.append(ch)
+                    i += 1
+        masked.append("".join(out))
+    return masked
 
 
 def generate_mutants(source: str) -> list[Mutant]:
-    """Generate targeted .rt body mutations, excluding multi-line requires/ensures/ghost blocks and string literals."""
+    """Generate targeted .rt body mutations, excluding requires/ensures/ghost blocks, comments, and string literals."""
     lines = source.splitlines()
+    masked_lines = _mask_comments_and_strings(lines)
     mutants: list[Mutant] = []
     idx = 0
     in_spec_block = False
     spec_brace_depth = 0
 
     for i, line in enumerate(lines):
-        stripped = line.strip()
-        code_no_strings = _strip_strings(line)
-        opens = code_no_strings.count("{")
-        closes = code_no_strings.count("}")
+        code_masked = masked_lines[i]
+        opens = code_masked.count("{")
+        closes = code_masked.count("}")
 
         if in_spec_block:
             spec_brace_depth += opens - closes
@@ -83,21 +126,21 @@ def generate_mutants(source: str) -> list[Mutant]:
                 spec_brace_depth = 0
             continue
 
-        if SPEC_BLOCK_START_RE.match(line):
+        if SPEC_BLOCK_START_RE.match(code_masked):
             depth = opens - closes
             if depth > 0 or opens == 0:
                 in_spec_block = True
                 spec_brace_depth = max(depth, 0)
             continue
 
-        if not stripped or stripped.startswith("//"):
+        if not code_masked.strip():
             continue
 
-        for rule_name, old, new in MUTATION_RULES:
-            pos = code_no_strings.find(old)
-            if pos != -1:
+        for rule_name, pattern, new in MUTATION_RULES:
+            m = pattern.search(code_masked)
+            if m is not None:
                 idx += 1
-                mutated_line = line[:pos] + new + line[pos + len(old) :]
+                mutated_line = line[: m.start()] + new + line[m.end() :]
                 new_lines = list(lines)
                 new_lines[i] = mutated_line
                 mutants.append(
@@ -113,8 +156,8 @@ def generate_mutants(source: str) -> list[Mutant]:
     return mutants
 
 
-def _default_exec(cmd: list[str], use_wsl: bool = False, timeout_s: int = 120) -> int | None:
-    full_cmd = ["wsl", "-d", "rattle-ubuntu", "-u", "root", "--"] + cmd if use_wsl and os.name == "nt" else cmd
+def _default_exec(cmd: list[str], use_wsl: bool | None = None, timeout_s: int = 120) -> int | None:
+    full_cmd = build_backend_cmd(cmd, use_wsl=use_wsl)
     try:
         return subprocess.run(full_cmd, timeout=timeout_s, check=False).returncode
     except subprocess.TimeoutExpired:
@@ -126,21 +169,21 @@ def run_mutation_audit(
     theorem_cmd: list[str],
     cache_target: str,
     exec_fn: Callable[[list[str]], int | None] | None = None,
-    use_wsl: bool = False,
+    use_wsl: bool | None = None,
 ) -> list[MutationResult]:
-    """Run rattle theorem over each mutant with validated cache purge and honest exit classification."""
+    """Run rattle theorem over each mutant with LF writes, exact-byte restore, and symlink-safe cache purge."""
     if not validate_cache_target(cache_target):
         raise ValueError(f"scales audit: unsafe mutation cache target rejected: {cache_target!r}")
     runner = exec_fn or (lambda cmd: _default_exec(cmd, use_wsl=use_wsl))
-    original = source_path.read_text(encoding="utf-8")
-    mutants = generate_mutants(original)
+    original_bytes = source_path.read_bytes()
+    original_text = original_bytes.decode("utf-8")
+    mutants = generate_mutants(original_text)
     results: list[MutationResult] = []
     try:
         for m in mutants:
-            source_path.write_text(m.mutated_source, encoding="utf-8")
-            purge_rc = runner(["rm", "-rf", "--", cache_target])
-            if purge_rc != 0:
-                raise RuntimeError(f"scales audit: failed to purge mutation cache {cache_target!r}")
+            source_path.write_text(m.mutated_source, encoding="utf-8", newline="\n")
+            if not safe_purge_cache(cache_target, runner):
+                raise RuntimeError(f"scales audit: symlink rejected or failed to purge mutation cache {cache_target!r}")
             rc = runner(theorem_cmd)
             results.append(
                 MutationResult(
@@ -152,5 +195,5 @@ def run_mutation_audit(
                 )
             )
     finally:
-        source_path.write_text(original, encoding="utf-8")
+        source_path.write_bytes(original_bytes)
     return results

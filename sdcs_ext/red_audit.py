@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import secrets
+import socket
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
+
+MAX_CI_RESPONSE_BYTES = 2 * 1024 * 1024
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 GENERAL_CHECKLIST = [
     "Zero/empty boundary conditions (empty slices, zero amounts, division by zero).",
@@ -43,6 +49,40 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 def _sanitize_untrusted(text: str) -> str:
     """Neutralize code fences and angle brackets so untrusted payloads cannot close XML delimiters."""
     return text.replace("```", "` ` `").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def validate_ci_endpoint(ci_endpoint: str) -> None:
+    """Block SSRF to cloud metadata / link-local IPs and require https:// for non-loopback hosts."""
+    parsed = urllib.parse.urlparse(ci_endpoint)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"scales audit: --ci-endpoint must use http:// or https://, got {ci_endpoint!r}")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"scales audit: --ci-endpoint missing host: {ci_endpoint!r}")
+    is_loopback_host = host in LOOPBACK_HOSTS
+    if parsed.scheme == "http" and not is_loopback_host:
+        raise ValueError(f"scales audit: remote --ci-endpoint must use https:// (plaintext http:// only allowed on loopback): {ci_endpoint!r}")
+
+    def _check_ip(ip_str: str) -> None:
+        ip = ipaddress.ip_address(ip_str)
+        if ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+            raise ValueError(f"scales audit: refusing link-local/reserved --ci-endpoint IP: {ip_str}")
+        if parsed.scheme == "http" and not ip.is_loopback:
+            raise ValueError(f"scales audit: plaintext http:// resolved to non-loopback IP: {ip_str}")
+
+    try:
+        _check_ip(host)
+        return
+    except ValueError as exc:
+        if "scales audit:" in str(exc):
+            raise
+    # Resolve hostname DNS and reject any disallowed target IP
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"scales audit: unable to resolve --ci-endpoint host {host!r}: {exc}") from exc
+    for info in infos:
+        _check_ip(str(info[4][0]))
 
 
 def build_cold_audit_packet(
@@ -95,9 +135,8 @@ def run_ci_endpoint_audit(
     model: str = "gemma4-26b:latest",
     timeout_s: int = 120,
 ) -> str:
-    """Optional headless CI-only HTTP call to an OpenAI-compatible endpoint (redirects blocked)."""
-    if not ci_endpoint.startswith(("http://", "https://")):
-        raise ValueError(f"scales audit: --ci-endpoint must use http:// or https://, got {ci_endpoint!r}")
+    """Optional headless CI-only HTTP call to an OpenAI-compatible endpoint (SSRF + redirect + size guarded)."""
+    validate_ci_endpoint(ci_endpoint)
     payload = {
         "model": model,
         "temperature": 0.0,
@@ -114,5 +153,17 @@ def run_ci_endpoint_audit(
     )
     opener = urllib.request.build_opener(_NoRedirectHandler())
     with opener.open(req, timeout=timeout_s) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
-    return body["choices"][0]["message"]["content"]
+        raw = resp.read(MAX_CI_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_CI_RESPONSE_BYTES:
+        raise ValueError(f"scales audit: CI endpoint response exceeded {MAX_CI_RESPONSE_BYTES} bytes")
+    body = json.loads(raw.decode("utf-8"))
+    if not isinstance(body, dict):
+        raise TypeError("scales audit: malformed CI endpoint JSON response (expected object)")
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("scales audit: CI endpoint JSON response missing choices[0]")
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        raise TypeError("scales audit: CI endpoint JSON response missing message object")
+    content = msg.get("content")
+    return "" if content is None else str(content)

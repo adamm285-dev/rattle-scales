@@ -146,6 +146,8 @@ pub fn check_and_mark_nonce(
             × (result ≡ false → specs.has_key set.old.entries src_chain dst_chain app_id nonce)
             × (result ≡ true → specs.no_key set.old.entries src_chain dst_chain app_id nonce)
             × (specs.preserves_history set.old.entries set.new.entries)
+            × (result ≡ false → set.new.entries ≡ set.old.entries)
+            × (result ≡ true → length set.new.entries ≡ length set.old.entries + 1)
     }
 {
     let mut i: usize = 0;

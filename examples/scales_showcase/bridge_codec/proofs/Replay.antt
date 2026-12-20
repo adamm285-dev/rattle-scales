@@ -25,7 +25,9 @@ check_and_mark_nonce-returns-then-nonce-nonce known =
     ( (known.loop-i.i, grind, (known.element-value.value, grind, grind)),
       (λ _. (known.loop-i.i, grind, (known.element-value.value, grind, grind))),
       (λ h. absurd (grind h)),
-      (λ j _. grind) )
+      (λ j _. grind),
+      (λ _. grind),
+      (λ h. absurd (grind h)) )
 
 pub check_and_mark_nonce-returns {𝓁} : check_and_mark_nonce-returns-goal {𝓁}
 check_and_mark_nonce-returns known =
@@ -56,4 +58,11 @@ check_and_mark_nonce-returns known =
           dst_chain = known.args.dst_chain;
           app_id = known.args.app_id;
           nonce = known.args.nonce
-      }) j hj)) )
+      }) j hj)),
+      (λ h. absurd (grind h)),
+      (λ _. grind (len_snoc known.args.set.old.entries (record {
+          src_chain = known.args.src_chain;
+          dst_chain = known.args.dst_chain;
+          app_id = known.args.app_id;
+          nonce = known.args.nonce
+      }))) )

@@ -44,7 +44,7 @@ Grounded directly in upstream `/root/src/rattle` (`skills/rattle/SKILL.md`, `ski
 
 ## 2. Everything Inside Pure `#[total]` Rattle `core/` (Five Proved Invariants)
 
-Do NOT duplicate a "Python reference planner" or manifest parser in `runner/`. Keep `core/` as the sole owner of Scales's logic (using a clean, canonical, line-oriented UTF-8 stdin/stdout wire format between `core` and the ~150-line `runner/` executor) and prove these 5 invariants in AnTT:
+Do NOT duplicate a "Python reference planner" or manifest parser in `runner/`. Keep `core/` as the sole owner of Scales's logic (using an unforgeable length-prefixed `FRAME` UTF-8 stdin/stdout wire format between `core` and the thin Python `runner/` executor) and prove these 5 invariants (+ proved safe crate-name and relative `root` path validation) in AnTT:
 
 1. **Acyclic DAG + Canonical Postorder (`THREAT_MODEL.md` Library-Order Fix):**
    - `plan_build` is `#[total]` and proves no cycle exists and every dependency strictly precedes its dependents in a single canonical order (lexicographic tie-breaking on crate name).
@@ -55,8 +55,8 @@ Do NOT duplicate a "Python reference planner" or manifest parser in `runner/`. K
 4. **Guaranteed Pre-Step Cache Purge + Command Emission (`proofs.bzl:165` Fix):**
    - `core/` emits the exact zero-Bazel `rattle` command stream (`interface`, `bodies`, `object`, `link`, `logic`, `contracts`, `theorem`, `typing`, `verdict`) and proves every proved step is immediately preceded by `PURGE_CACHE <output>.cache`.
 5. **`Scales.lock` Contract-Hash Continuity + `.verdict.axioms` + Execution Transcript Verification:**
-   - `core/` compares each crate's pinned `contract_hash` (computed over **comment-stripped, whitespace-normalized token streams** of exported `requires`/`ensures` + `specs/*.antt`, plus the compiled `NAME.contracts` SHA-256 so formatting/comment edits never cause false drift) against current hashes and emits `CONTRACT_DRIFT` on any semantic change.
-   - `core/` verifies `unproved == []`, `proved == true`, and `axioms ⊆ allowed_axioms` on **every node in the transitive DAG** (not just the root binary), checks emitted `.verdict.axioms`, formats `scales tree --axioms`, and validates `runner/`'s post-run execution transcript (`exit_code == 0`, `cache_absent_before == true` for every proved step) before `scales prove` exits `0`.
+   - `core/` compares each crate's pinned `contract_hash` (computed via canonical FNV-1a 64-bit hex over **comment-stripped, string-masked, whitespace-normalized token streams** of workspace `.rt`/`.antt` spec & source files so formatting/comment edits never cause false drift) against current hashes and emits `ContractDrift` on any semantic change.
+   - `core/` verifies `unproved == []`, `proved == true`, and `axioms ⊆ allowed_axioms` on **every node in the transitive DAG** (not just the root binary), checks emitted `.verdict.axioms` against `Scales.toml`'s `allowed_axioms` (`MODE verdict-axioms`), formats `scales tree`, and re-derives the expected plan from the workspace to validate `runner/`'s post-run execution transcript (`exit_code == 0`, `cache_absent_before == true`, exact purge target match) before `scales prove` exits `0`.
 
 ---
 
@@ -98,11 +98,11 @@ Pins `rattle_toolchain_sha256` (e.g. `"f33002fbf311d44a0c1d4df229dbcbed5bdb06e40
 > **Honest Scope:** Rattle proves `code == spec`; Scales proves the build plan and trust closure; nobody can formally prove `spec == intent`. `scales audit` stress-tests and falsifies specs via deterministic linters, formal contract mutation testing, and heuristic cold adversarial review.
 
 ### CLI Surface (`python -m runner.cli` / `scales`)
-- `scales new <name> [--bin] [--force]` / `scales check` (scaffold starter crate or run verified `core/` planner dry-run)
-- `scales build` (fast unproved dev binary via `rattle object --baseline` + `rattle link`)
-- `scales prove [--strict-core]` (full zero-Bazel verified DAG with pre-step cache purge, `.verdict.axioms` verification, and `Scales.lock` verification; `--strict-core` rechecks finished proof artifacts through `antt-core` (`kernels/proved`), the independent proved kernel with zero elaborator; supports `--agent` / `--json` Gate-D output)
-- `scales tree --axioms` (dependency tree showing per-crate trust footprint: `[PURE 0 axioms]` vs axioms/unproved/foreign/contract-drift flags)
-- `scales audit [--profile general|defi] [--mutate] [--agent] [--ci-endpoint URL]` (Layer A deterministic checks + optional Layer B formal contract mutation testing + Layer C offline Cold Sub-Agent Audit Packet; `--ci-endpoint` optional for headless CI only)
+- `scales new <name> [--bin] [--force]` / `scales check` (scaffold LF-clean starter crate or run verified `core/` planner dry-run)
+- `scales build` (fast unproved dev binary via `rattle object --baseline` + `rattle link --unproved`)
+- `scales prove [--strict-core] [--max-mem-gb N]` (full zero-Bazel verified DAG with pre-step symlink-safe cache purge, binary-to-`.verdict` identity check, `.verdict.axioms` verification, and workspace-bound transcript verification; `--strict-core` rechecks finished `.contracts.cache`/`.theorem.cache` artifacts through `antt-core --kernel both`)
+- `scales tree` (dependency tree showing per-crate trust footprint: `[PURE 0 axioms]` vs `[NON_PURE]`)
+- `scales audit --spec <path> [--profile general|defi] [--mutate] [--agent] [--distill-log <log>] [--ci-endpoint URL]` (Layer A deterministic checks + Gate-D log distiller + optional Layer B formal contract mutation testing + Layer C offline Cold Sub-Agent Audit Packet; `--ci-endpoint` optional for headless CI only)
 
 ---
 

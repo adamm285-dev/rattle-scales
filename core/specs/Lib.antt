@@ -14,7 +14,7 @@ abbrev pub bytes_in_list : List ℕ → List (List ℕ) → Type 0
 bytes_in_list needle haystack =
     (idx : ℕ) × (get_elem? haystack idx ≡ Some needle)
 
--- Safe crate-name byte predicate: [A-Za-z0-9_-]
+-- Safe crate-name byte predicate: [A-Za-z0-9_-], first byte cannot be '-' (45)
 abbrev pub is_safe_name_byte : ℕ → Bool
 is_safe_name_byte b =
     (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57) || eqb b 95 || eqb b 45
@@ -22,7 +22,26 @@ is_safe_name_byte b =
 abbrev pub is_safe_crate_name : List ℕ → Type 0
 is_safe_crate_name name =
     (0 < length name)
+    × ((b0 : ℕ) → get_elem? name 0 ≡ Some b0 → b0 ≢ 45)
     × ((k : ℕ) → (b : ℕ) → get_elem? name k ≡ Some b → is_safe_name_byte b ≡ true)
+
+-- Safe relative crate-root path predicate: [A-Za-z0-9._/-], no leading '-' or '/', no '..'
+abbrev pub is_safe_path_byte : ℕ → Bool
+is_safe_path_byte b =
+    (leb 65 b && leb b 90) || (leb 97 b && leb b 122) || (leb 48 b && leb b 57)
+        || eqb b 95 || eqb b 45 || eqb b 46 || eqb b 47
+
+abbrev pub is_safe_rel_path : List ℕ → Type 0
+is_safe_rel_path path =
+    (0 < length path)
+    × ((b0 : ℕ) → get_elem? path 0 ≡ Some b0 → (b0 ≢ 45) × (b0 ≢ 47))
+    × ((k : ℕ) → (b : ℕ) → get_elem? path k ≡ Some b → is_safe_path_byte b ≡ true)
+    × ((k : ℕ) → get_elem? path k ≡ Some 46 → get_elem? path (k + 1) ≢ Some 46)
+
+abbrev pub all_roots_safe : List CrateInfo → Type 0
+all_roots_safe crates =
+    (i : ℕ) → (c : CrateInfo) → i < length crates → get_elem? crates i ≡ Some c
+        → 0 < length c.root_path → is_safe_rel_path c.root_path
 
 -- Helper: whether a StepKind tag represents a proved rattle step
 -- (Contracts = 6, Theorem = 7, Typing = 8, Verdict = 9; PurgeCache = 0)
