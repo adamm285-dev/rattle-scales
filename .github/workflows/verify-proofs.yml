@@ -40,7 +40,7 @@ jobs:
             echo "ERROR: checked out $ACTUAL_HEAD != $RATTLE_REV" >&2
             exit 1
           fi
-          if ! (cd "$RATTLE_SRC" && ./bootstrap.sh > bootstrap.log 2>&1); then
+          if ! (cd "$RATTLE_SRC/rattle" && ./bootstrap.sh > "$RATTLE_SRC/bootstrap.log" 2>&1); then
             echo "=== bootstrap.sh failed; last 100 lines ===" >&2
             tail -n 100 "$RATTLE_SRC/bootstrap.log" >&2 || true
             exit 1

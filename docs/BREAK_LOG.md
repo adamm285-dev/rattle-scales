@@ -325,3 +325,24 @@ Every claim in the eventual launch review article must cite an entry in this fil
 
 
 
+
+---
+
+## Independent Proof Verification Receipts (`scripts/verify_all_proofs.sh` & `Dockerfile.verify`)
+
+- **Local WSL2 (`rattle-ubuntu`, source-bootstrapped `anthropics/rattle` @ `3237c1496bb7566637d2bacf51c67d8c984d4e56`):**
+  - Command: `RATTLE_SRC=/root/src/rattle ./scripts/verify_all_proofs.sh`
+  - Elapsed: **`4m 54s`**, exit code **`0`**
+  - Toolchain: `rattle` SHA-256 `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`, `antt-core` SHA-256 `04eee854093ec0095cb49e1921c5e1f54521495faee239c06d691802a439e2e3`
+  - `[1/5] vault_ledger`: `contracts` + `theorem` + `typing` PASS
+  - `[2/5] bridge_codec`: `contracts` + `theorem` + `typing` PASS
+  - `[3/5] trace_cli`: `contracts` + `theorem` + `verdict` (0 crate axioms) + live ELF run PASS (`TRACE_CLI_PROVED_OK: roundtrip=1 fee=100 replay_first=true replay_dup=false shares>0 payout>0 conservation=ok`)
+  - `[4/5] scales_core`: `contracts` + `theorem` + `typing` PASS (`13.86s`, `512.6 MB` Peak RSS on `rattle typing` with full transitive `--contracts` flags)
+  - `[5/5] Dual-kernel antt-core --kernel both --allow-native-ext char,nat,string --allow-axioms Prim.Axiom.ac,Prim.Axiom.lem`: **`checked: 450,102 items`**, **`passed`**, **0 crate axioms**
+
+- **Clean Docker Container (`Dockerfile.verify`, `ghcr.io/nwnuyhs/rattle:full` @ `sha256:311298f7b81fefd0b96c1842b34e4d186b3b70daa3c72e475b139d0c92022126`):**
+  - Command: `docker build --no-cache --progress=plain -f Dockerfile.verify .`
+  - Elapsed: **`5m 43s`**, exit code **`0`** (`DOCKER_VERIFY_EXIT=0`)
+  - Verified `/opt/rattle/bin/rattle: OK` (`f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`, exact match with independent source bootstraps in `anthropics/rattle#13`) and `UPSTREAM_COMMIT=3237c1496bb7566637d2bacf51c67d8c984d4e56`
+  - `[1/5] vault_ledger` (`77s`), `[2/5] bridge_codec` (`79s`), `[3/5] trace_cli` (`73s`, `TRACE_CLI_PROVED_OK`, 0 crate axioms), `[4/5] scales_core` (`80s`): **ALL 4 CRATES VERIFIED GREEN (0 CRATE AXIOMS)** (`[5/5] antt-core` skipped in `RATTLE_HOME` image because `antt-core` is not bundled in `ghcr.io/nwnuyhs/rattle:full`)
+  - Output SHA-256s: `vl.typing` `54de54d033d03db3de11dfa088794a14242c12ac133501490ed1a7f9fe7a8563`, `bc.typing` `d2fb049e256f197c4f14797504fc326aba11ddab870caaeb46b08324e166831b`, `trace_cli` `e5f52b817fe7e2c739b7b2bdb1c8f7554ddd0a2477b60456901185005004a2ba`, `sc.typing` `038c41c6fee0a6d80e61dd3c07c785eb638f38b953aaf583369296381281ed4c`

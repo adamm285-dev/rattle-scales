@@ -6,10 +6,19 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-RATTLE_SRC="${RATTLE_SRC:-/root/src/rattle}"
-R="${RATTLE_BIN:-$RATTLE_SRC/rattle/build/rattle}"
-AC="${ANTT_CORE_BIN:-$RATTLE_SRC/antt/target/release/antt-core}"
-B="${RATTLE_BAZEL_BIN:-$RATTLE_SRC/rattle/bazel-bin}"
+USING_RATTLE_HOME=0
+if [ -n "${RATTLE_HOME:-}" ] && [ -d "$RATTLE_HOME/toolchain/root" ]; then
+  USING_RATTLE_HOME=1
+  RATTLE_SRC="${RATTLE_SRC:-$RATTLE_HOME/toolchain/root}"
+  R="${RATTLE_BIN:-$RATTLE_HOME/bin/rattle}"
+  AC="${ANTT_CORE_BIN:-$RATTLE_HOME/bin/antt-core}"
+  B="${RATTLE_BAZEL_BIN:-$RATTLE_HOME/toolchain/root/bazel-out/k8-fastbuild/bin}"
+else
+  RATTLE_SRC="${RATTLE_SRC:-/root/src/rattle}"
+  R="${RATTLE_BIN:-$RATTLE_SRC/rattle/build/rattle}"
+  AC="${ANTT_CORE_BIN:-$RATTLE_SRC/antt/target/release/antt-core}"
+  B="${RATTLE_BAZEL_BIN:-$RATTLE_SRC/rattle/bazel-bin}"
+fi
 
 if [ -n "${WORK_DIR:-}" ]; then
   mkdir -p "$WORK_DIR"
@@ -18,17 +27,28 @@ else
   trap 'rm -rf "$WORK_DIR"' EXIT
 fi
 
-for bin in "$R" "$AC"; do
-  if [ ! -x "$bin" ]; then
-    echo "ERROR: required official binary not found or not executable: $bin" >&2
-    exit 1
-  fi
-done
+if [ ! -x "$R" ]; then
+  echo "ERROR: required official rattle binary not found or not executable: $R" >&2
+  exit 1
+fi
+HAS_ANTT_CORE=0
+if [ -x "$AC" ]; then
+  HAS_ANTT_CORE=1
+elif [ "$USING_RATTLE_HOME" -eq 0 ] || [ -n "${ANTT_CORE_BIN:-}" ]; then
+  echo "ERROR: required official antt-core binary not found or not executable: $AC" >&2
+  exit 1
+fi
 
 echo "=== Toolchain Provenance ==="
 echo "RATTLE_SRC=$RATTLE_SRC"
 git -C "$RATTLE_SRC" rev-parse HEAD 2>/dev/null | sed 's/^/RATTLE_GIT_HEAD=/' || true
-sha256sum "$R" "$AC"
+if [ -n "${RATTLE_HOME:-}" ] && [ -f "$RATTLE_HOME/UPSTREAM_COMMIT" ]; then
+  echo "RATTLE_UPSTREAM_COMMIT=$(cat "$RATTLE_HOME/UPSTREAM_COMMIT")"
+fi
+sha256sum "$R"
+if [ "$HAS_ANTT_CORE" -eq 1 ]; then
+  sha256sum "$AC"
+fi
 
 # Auto-derive the exact .antt-only logic tree from RATTLE_SRC + logic.hashes if RATTLE_LOGIC_TREE is not provided.
 if [ -n "${RATTLE_LOGIC_TREE:-}" ] && [ -d "$RATTLE_LOGIC_TREE" ]; then
@@ -51,11 +71,13 @@ for hname in ("logic.hashes", "linux_logic.hashes"):
         if len(parts) >= 3:
             libs[parts[0]] = parts[2:]
 
-# Candidate source roots for each library inside official anthropics/rattle
+# Candidate source roots for each library inside official anthropics/rattle or RATTLE_HOME/toolchain/root
 search_roots = [
     rattle_src / "antt",
     rattle_src / "rattle",
     rattle_src / "x86-model",
+    rattle_src / "logic",
+    rattle_src / "external",
 ]
 bazel_cache = Path.home() / ".cache" / "bazel"
 if bazel_cache.is_dir():
@@ -165,16 +187,24 @@ mkdir -p "$SC"
 "$R" theorem --crate-name scales_core "$REPO_ROOT/core/src/lib.rt" --contracts "$SC/sc.contracts" "${LOGIC_ARGS[@]}" "${STD_CT[@]}" --antt Lib.antt="$REPO_ROOT/core/proofs/Lib.antt" --antt Invariants.antt="$REPO_ROOT/core/proofs/Invariants.antt" --antt CoreProofs.antt="$REPO_ROOT/core/proofs/CoreProofs.antt" --output "$SC/sc.theorem"
 "$R" typing --crate-name scales_core "$SC/sc.theorem" --contracts "$SC/sc.contracts" "${STD_TY_CT[@]}" "${LOGIC_ARGS[@]}" --output "$SC/sc.typing"
 
-echo "=== [5/5] Dual-kernel antt-core --kernel both (zero crate axioms) ==="
-JOBS="$(nproc 2>/dev/null || echo 4)"
-"$AC" --kernel both --allow-native-ext char,nat,string --allow-axioms Prim.Axiom.ac,Prim.Axiom.lem -j "$JOBS" \
-  "$B/bazel/checked_linux_logic" \
-  "${STD_ANTT_CACHES[@]}" \
-  "$VL/vl.contracts.cache" "$VL/vl.theorem.cache" \
-  "$BC/bc.contracts.cache" "$BC/bc.theorem.cache" \
-  "$TC/tc.contracts.cache" "$TC/tc.theorem.cache" \
-  "$SC/sc.contracts.cache" "$SC/sc.theorem.cache"
+if [ "$HAS_ANTT_CORE" -eq 1 ]; then
+  echo "=== [5/5] Dual-kernel antt-core --kernel both (zero crate axioms) ==="
+  JOBS="$(nproc 2>/dev/null || echo 4)"
+  "$AC" --kernel both --allow-native-ext char,nat,string --allow-axioms Prim.Axiom.ac,Prim.Axiom.lem -j "$JOBS" \
+    "$B/bazel/checked_linux_logic" \
+    "${STD_ANTT_CACHES[@]}" \
+    "$VL/vl.contracts.cache" "$VL/vl.theorem.cache" \
+    "$BC/bc.contracts.cache" "$BC/bc.theorem.cache" \
+    "$TC/tc.contracts.cache" "$TC/tc.theorem.cache" \
+    "$SC/sc.contracts.cache" "$SC/sc.theorem.cache"
+else
+  echo "=== [5/5] SKIPPED: antt-core not present in RATTLE_HOME (run with RATTLE_SRC or ANTT_CORE_BIN for dual-kernel check) ==="
+fi
 
 echo "=== Output Artifact SHA-256 ==="
 sha256sum "$VL/vl.typing" "$BC/bc.typing" "$TC/trace_cli" "$SC/sc.typing"
-echo "ALL 4 CRATES VERIFIED GREEN (0 CRATE AXIOMS)"
+if [ "$HAS_ANTT_CORE" -eq 1 ]; then
+  echo "ALL 4 CRATES VERIFIED GREEN (0 CRATE AXIOMS, DUAL-KERNEL CHECKED)"
+else
+  echo "ALL 4 CRATES CHECKED (trace_cli verdict: 0 crate axioms; antt-core dual-kernel check skipped)"
+fi

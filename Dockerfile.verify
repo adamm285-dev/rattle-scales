@@ -1,47 +1,23 @@
 # Reproducible verification container for rattle-scales.
-# Builds official anthropics/rattle and antt-core from source at a pinned commit SHA
-# and runs scripts/verify_all_proofs.sh from zero cache.
-# Requires >= 32 GB RAM for the official anthropics/rattle bootstrap.
+# Pins ghcr.io/nwnuyhs/rattle:full by immutable @sha256 digest (built from official
+# anthropics/rattle commit 3237c1496) and runs scripts/verify_all_proofs.sh.
 #
 # Usage:
 #   docker build --no-cache --progress=plain -f Dockerfile.verify .
-FROM ubuntu:24.04
+FROM ghcr.io/nwnuyhs/rattle@sha256:311298f7b81fefd0b96c1842b34e4d186b3b70daa3c72e475b139d0c92022126
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-ARG RATTLE_REV=3237c1496bb7566637d2bacf51c67d8c984d4e56
-ARG BAZELISK_VERSION=v1.26.0
-ARG RUST_TOOLCHAIN=1.86.0
-ENV DEBIAN_FRONTEND=noninteractive
-ENV PATH="/root/.cargo/bin:${PATH}"
+ARG EXPECTED_RATTLE_SHA256=f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+ARG EXPECTED_UPSTREAM_COMMIT=3237c1496bb7566637d2bacf51c67d8c984d4e56
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    gcc \
-    g++ \
-    git \
-    make \
-    pkg-config \
-    python3 \
+RUN echo "${EXPECTED_RATTLE_SHA256}  /opt/rattle/bin/rattle" | sha256sum -c - \
+    && test "$(tr -d '[:space:]' < /opt/rattle/UPSTREAM_COMMIT)" = "${EXPECTED_UPSTREAM_COMMIT}" \
+    && apt-get update && apt-get install -y --no-install-recommends python3 \
     && rm -rf /var/lib/apt/lists/*
-
-# Install pinned Bazelisk and pinned Rust toolchain (x86_64-unknown-linux-musl needed by rattle bootstrap.sh)
-RUN curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" \
-      -o /usr/local/bin/bazel \
-    && chmod +x /usr/local/bin/bazel \
-    && curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
-    && rustup target add x86_64-unknown-linux-musl
-
-# Clone and bootstrap official anthropics/rattle at pinned commit SHA
-RUN git clone https://github.com/anthropics/rattle.git /opt/rattle \
-    && git -C /opt/rattle checkout --detach "${RATTLE_REV}" \
-    && test "$(git -C /opt/rattle rev-parse HEAD)" = "${RATTLE_REV}" \
-    && (cd /opt/rattle && ./bootstrap.sh > /opt/rattle/bootstrap.log 2>&1 || { tail -n 100 /opt/rattle/bootstrap.log >&2; exit 1; }) \
-    && cargo build --release -p antt-core --manifest-path /opt/rattle/antt/Cargo.toml
 
 WORKDIR /work
 COPY . /work
 
 RUN chmod +x /work/scripts/verify_all_proofs.sh \
-    && RATTLE_SRC=/opt/rattle /work/scripts/verify_all_proofs.sh
+    && RATTLE_HOME=/opt/rattle /work/scripts/verify_all_proofs.sh

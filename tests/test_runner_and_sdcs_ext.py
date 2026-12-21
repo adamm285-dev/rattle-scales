@@ -2110,3 +2110,41 @@ def test_wave2_claude_audit_regressions(tmp_path: Path, monkeypatch) -> None:
 
 
 
+
+
+def test_failed_build_removes_stale_output_binary(tmp_path: Path) -> None:
+    """When a link/verdict step fails, any pre-existing output binary in the workspace is removed."""
+    from runner.cli import execute_plan
+
+    ws = tmp_path / "stale_ws"
+    (ws / "build").mkdir(parents=True)
+    stale_bin = ws / "build" / "app"
+    stale_bin.write_bytes(b"OLD_STALE_ELF")
+
+    buf = io.StringIO()
+    rc = execute_plan(
+        [
+            "EXEC rattle link --crate-name app --output build/app build/app.rto",
+            "OK",
+        ],
+        exec_fn=lambda _: 1,
+        cwd=ws,
+        out_stream=buf,
+    )
+    assert rc == 1
+    assert not stale_bin.exists()
+
+    # Also cleans stale link output when an earlier theorem step fails before link runs
+    stale_bin.write_bytes(b"OLD_STALE_ELF_2")
+    rc2 = execute_plan(
+        [
+            "EXEC rattle theorem --crate-name app src/main.rt",
+            "EXEC rattle link --crate-name app --output build/app build/app.rto",
+            "OK",
+        ],
+        exec_fn=lambda toks: 1 if "theorem" in toks else 0,
+        cwd=ws,
+        out_stream=buf,
+    )
+    assert rc2 == 1
+    assert not stale_bin.exists()

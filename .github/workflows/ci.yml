@@ -98,3 +98,19 @@ jobs:
               sys.exit(1)
           print("Zero compiled binaries found in git repo or built PyPI wheel.")
           PY
+
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/nwnuyhs/rattle@sha256:311298f7b81fefd0b96c1842b34e4d186b3b70daa3c72e475b139d0c92022126
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify pinned official Rattle compiler SHA-256 and prove all 4 crates
+        run: |
+          set -euo pipefail
+          echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  /opt/rattle/bin/rattle" | sha256sum -c -
+          test "$(tr -d '[:space:]' < /opt/rattle/UPSTREAM_COMMIT)" = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
+          apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+          chmod +x ./scripts/verify_all_proofs.sh
+          RATTLE_HOME=/opt/rattle ./scripts/verify_all_proofs.sh

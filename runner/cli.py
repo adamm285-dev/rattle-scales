@@ -572,6 +572,7 @@ def execute_plan_parallel(
         for uid in sorted(unit_records):
             transcript_out.extend(unit_records[uid])
     if first_error is not None:
+        _cleanup_stale_outputs(units, ws)
         return first_error
     for target in trailing_purges:
         if not safe_purge_cache(target, purge_runner):
@@ -582,6 +583,26 @@ def execute_plan_parallel(
     for msg in prints:
         print(msg, file=out)
     return 0
+
+
+def _cleanup_stale_outputs(units: list[dict[str, object]], ws: Path) -> None:
+    """Remove stale link/verdict output binaries inside the workspace on build failure."""
+    ws_resolved = ws.resolve()
+    for u in units:
+        if u.get("kind_tag") not in (STEP_KIND_TAGS["link"], STEP_KIND_TAGS["verdict"]):
+            continue
+        outs: set[str] = set(u.get("outputs") or set())  # type: ignore[arg-type]
+        for rel in outs:
+            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                continue
+            cand = ws / rel
+            if cand.is_symlink() or not cand.is_file():
+                continue
+            try:
+                cand.resolve().relative_to(ws_resolved)
+            except ValueError:
+                continue
+            cand.unlink(missing_ok=True)
 
 
 def _make_purge_record(target: str) -> dict[str, object]:
@@ -631,11 +652,12 @@ def execute_plan(
         print(f"{APP_NAME}: invalid memory budget: {memory_budget_gb}", file=out)
         return 2
     ws = cwd or Path.cwd()
+    plan_list = list(plan_lines)
     purge_runner = exec_fn or (lambda cmd: run_host_cmd(cmd, cwd=ws).returncode)
     cache_absent_for_next = False
     saw_ok = False
     exec_count = 0
-    for raw in plan_lines:
+    for raw in plan_list:
         line = raw.strip()
         if not line:
             continue
@@ -727,6 +749,21 @@ def execute_plan(
                 transcript_out.append(rec)
             cache_absent_for_next = False
             if rc != 0:
+                planned_units: list[dict[str, object]] = []
+                for pl in plan_list:
+                    s = pl.strip()
+                    if s.startswith("EXEC "):
+                        try:
+                            ptoks = shlex.split(s[len("EXEC ") :].strip())
+                        except ValueError:
+                            continue
+                        planned_units.append(
+                            {
+                                "kind_tag": _infer_exec_kind_tag(ptoks),
+                                "outputs": _extract_output_artifacts(ptoks),
+                            }
+                        )
+                _cleanup_stale_outputs(planned_units, ws)
                 return rc
         elif line.startswith("PRINT "):
             print(line[len("PRINT ") :], file=out)
