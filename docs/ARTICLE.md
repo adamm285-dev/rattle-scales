@@ -8,6 +8,8 @@ The 30-second verdict after a full day of live builds: Anthropic's compiler and 
 
 Scope note: every measurement below comes from live builds on one Ryzen 7 7800X3D workstation inside WSL2 Ubuntu against Anthropic's December 17, 2026 preview at commit `3237c14`. If you want the controlled vault benchmark and the five-step verification checklist, jump straight to the lower half.
 
+> **Update (`v0.4.0`, December 20, 2026):** The measurements below document the original December 19 `v0.1.0` launch build. In [`v0.4.0`](https://github.com/adamm285-dev/rattle-scales/releases/tag/v0.4.0), refactoring the command-builder function cleared the `PartPasses` typing ceiling: both `scales-core-linux-x86_64` (`306 KB` static-pie ELF, **0 axioms**, `478,322` dual-kernel items + `1,413,462` verdict items) and `scales-native-linux-x86_64` (`1.6 MB` static-pie ELF, **1 declared C axiom** `scales_spawn_wait`, `485,756` dual-kernel items + `1,421,338` verdict items) now compile end-to-end via `rattle verdict -O3 --whole-program`. See the [current README](https://github.com/adamm285-dev/rattle-scales#readme) and [SOUNDNESS.md](https://github.com/adamm285-dev/rattle-scales/blob/main/SOUNDNESS.md) for current receipts.
+
 ## Bootstrapping Rattle Without the Bazel Monorepo
 
 Before running any code, I audited the upstream repository for telemetry, prebuilt artifacts, and hidden dependencies. Nothing questionable turned up. The tree holds zero prebuilt binaries and zero networking crates, and the proof assistant's Cargo workspace lists just four direct workspace dependencies: `libc`, `mimalloc`, `serde_json`, and `num-bigint`.

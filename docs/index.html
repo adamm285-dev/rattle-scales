@@ -224,6 +224,10 @@
 
     <p>Scope note: every measurement below comes from live builds on one Ryzen 7 7800X3D workstation inside WSL2 Ubuntu against Anthropic's December 17, 2026 preview at commit 3237c14. If you want the controlled vault benchmark and the five-step verification checklist, jump straight to the lower half.</p>
 
+    <blockquote>
+      <p><strong>Update (<code>v0.4.0</code>, December 20, 2026):</strong> The measurements below document the original December 19 <code>v0.1.0</code> launch build. In <a href="https://github.com/adamm285-dev/rattle-scales/releases/tag/v0.4.0"><code>v0.4.0</code></a>, refactoring the command-builder function cleared the <code>PartPasses</code> typing ceiling: both <code>scales-core-linux-x86_64</code> (<code>306 KB</code> static-pie ELF, <strong>0 axioms</strong>, <code>478,322</code> dual-kernel items + <code>1,413,462</code> verdict items) and <code>scales-native-linux-x86_64</code> (<code>1.6 MB</code> static-pie ELF, <strong>1 declared C axiom</strong> <code>scales_spawn_wait</code>, <code>485,756</code> dual-kernel items + <code>1,421,338</code> verdict items) now compile end-to-end via <code>rattle verdict -O3 --whole-program</code>. See the <a href="https://github.com/adamm285-dev/rattle-scales#readme">current README</a> and <a href="https://github.com/adamm285-dev/rattle-scales/blob/main/SOUNDNESS.md"><code>SOUNDNESS.md</code></a> for current receipts.</p>
+    </blockquote>
+
     <h2>Bootstrapping Rattle Without the Bazel Monorepo</h2>
 
     <p>Before running any code, I audited the upstream repository for telemetry, prebuilt artifacts, and hidden dependencies. Nothing questionable turned up. The tree holds zero prebuilt binaries and zero networking crates, and the proof assistant's Cargo workspace lists just four direct workspace dependencies: libc, mimalloc, serde_json, and num-bigint.</p>
