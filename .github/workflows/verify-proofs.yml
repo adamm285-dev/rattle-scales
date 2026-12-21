@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Validate pinned Rattle commit SHA and verify all 4 crates from official source
         env:
@@ -50,7 +50,7 @@ jobs:
 
       - name: Upload verification log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: verify-proofs-log
           path: verify-proofs.log
