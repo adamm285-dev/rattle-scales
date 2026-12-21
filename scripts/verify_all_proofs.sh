@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Reproducible zero-cache proof verification for all 4 Scales crates against official anthropics/rattle.
+# Reproducible zero-cache proof verification for Scales core + 3 showcase crates
+# against an official anthropics/rattle source checkout.
 # Usage:
 #   RATTLE_SRC=/path/to/official/rattle ./scripts/verify_all_proofs.sh
 set -euo pipefail
@@ -9,7 +10,6 @@ RATTLE_SRC="${RATTLE_SRC:-/root/src/rattle}"
 R="${RATTLE_BIN:-$RATTLE_SRC/rattle/build/rattle}"
 AC="${ANTT_CORE_BIN:-$RATTLE_SRC/antt/target/release/antt-core}"
 B="${RATTLE_BAZEL_BIN:-$RATTLE_SRC/rattle/bazel-bin}"
-LOGIC_TREE="${RATTLE_LOGIC_TREE:-/root/coil_logic_tree}"
 WORK_DIR="${WORK_DIR:-$(mktemp -d /tmp/scales_verify_XXXXXX)}"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -19,6 +19,21 @@ for bin in "$R" "$AC"; do
     exit 1
   fi
 done
+
+# Auto-derive the logic tree from RATTLE_SRC if RATTLE_LOGIC_TREE is not provided.
+if [ -n "${RATTLE_LOGIC_TREE:-}" ] && [ -d "$RATTLE_LOGIC_TREE" ]; then
+  LOGIC_TREE="$RATTLE_LOGIC_TREE"
+else
+  LOGIC_TREE="$WORK_DIR/logic_tree"
+  mkdir -p "$LOGIC_TREE"
+  for d in "$RATTLE_SRC/rattle/logic"/*; do
+    [ -d "$d" ] && ln -s "$d" "$LOGIC_TREE/$(basename "$d")"
+  done
+  CALL_TABLE_DIR=$(find "$RATTLE_SRC/rattle" "${HOME}/.cache/bazel" -maxdepth 6 -type d -name "src" -path "*call_table*" 2>/dev/null | head -n 1 || true)
+  if [ -n "$CALL_TABLE_DIR" ] && [ ! -e "$LOGIC_TREE/RattleCallTable" ]; then
+    ln -s "$CALL_TABLE_DIR" "$LOGIC_TREE/RattleCallTable"
+  fi
+fi
 
 LOGIC_ARGS=(--logic-hashes "$B/bazel/logic.hashes")
 while read -r name _rest; do
@@ -35,14 +50,12 @@ STD_IF=()
 STD_CT=()
 STD_TY_CT=()
 STD_TH=()
-STD_OBJS=()
 STD_ANTT_CACHES=()
 for c in "${STD_CRATES[@]}"; do
   STD_IF+=(--interface "$B/library/$c/$c.rti" --codegen-interface "$B/library/$c/$c.rtc")
   STD_CT+=(--interface "$B/library/$c/$c.rti" --contracts "$B/library/$c/$c.contracts")
   STD_TY_CT+=(--contracts "$B/library/$c/$c.contracts")
   [ -f "$B/library/$c/$c.theorem" ] && STD_TH+=("$B/library/$c/$c.theorem")
-  STD_OBJS+=("$B/library/$c/$c.rto")
   STD_ANTT_CACHES+=("$B/library/$c/$c.contracts.cache")
 done
 

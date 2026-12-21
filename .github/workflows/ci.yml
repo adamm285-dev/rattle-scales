@@ -19,9 +19,36 @@ jobs:
           pip install -e . pytest
       - name: Run pytest suite
         run: pytest -q
-      - name: Verify zero prebuilt binaries in repo
+      - name: Verify zero prebuilt binaries in git repo (ELF / PE / Mach-O / extensions)
         run: |
-          if find . -maxdepth 4 -type f \( -name "*.so" -o -name "*.dll" -o -name "*.exe" -o -name "*.rto" \) | grep -q .; then
-            echo "Found unexpected binary artifact in repository!" >&2
-            exit 1
-          fi
+          python - <<'PY'
+          import subprocess, sys
+          from pathlib import Path
+
+          BAD_EXTS = {".so", ".dll", ".exe", ".rto", ".dylib", ".a"}
+          ELF_MAGIC = b"\x7fELF"
+          MACHO_MAGICS = {b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"}
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          violations = []
+          for raw in files:
+              if not raw:
+                  continue
+              p = Path(raw.decode("utf-8"))
+              if not p.is_file() or p.is_symlink():
+                  continue
+              if p.suffix.lower() in BAD_EXTS:
+                  violations.append(f"{p} (forbidden extension)")
+                  continue
+              head = p.read_bytes()[:4]
+              if head == ELF_MAGIC:
+                  violations.append(f"{p} (ELF binary)")
+              elif head in MACHO_MAGICS:
+                  violations.append(f"{p} (Mach-O binary)")
+          if violations:
+              print("Found unexpected binary artifacts in repository:", file=sys.stderr)
+              for v in violations:
+                  print(f"  - {v}", file=sys.stderr)
+              sys.exit(1)
+          print("Zero binary artifacts found in git repository.")
+          PY

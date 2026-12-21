@@ -4,53 +4,41 @@ on:
   workflow_dispatch:
     inputs:
       rattle_rev:
-        description: "Official anthropics/rattle commit SHA to verify against"
+        description: "Pinned 40-char official anthropics/rattle commit SHA"
         required: false
         default: "3237c1496bb7566637d2bacf51c67d8c984d4e56"
-  push:
-    branches: [main]
-    paths:
-      - "core/**"
-      - "examples/scales_showcase/**"
-      - "scripts/verify_all_proofs.sh"
-      - ".github/workflows/verify-proofs.yml"
+      runner:
+        description: "Runner label (requires >= 32 GB RAM for official Rattle bootstrap)"
+        required: false
+        default: "self-hosted"
 
 jobs:
   verify-proofs:
-    # Full official anthropics/rattle bootstrap + AnTT proof checking requires >= 32 GB RAM.
-    # Run on a larger GitHub-hosted runner or self-hosted Linux runner with official rattle cached.
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache official anthropics/rattle build
-        id: rattle-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/src/rattle/rattle/build/rattle
-            ~/src/rattle/antt/target/release/antt-core
-            ~/src/rattle/rattle/bazel-bin
-            ~/coil_logic_tree
-          key: official-rattle-${{ github.event.inputs.rattle_rev || '3237c1496bb7566637d2bacf51c67d8c984d4e56' }}-v1
-
-      - name: Build official anthropics/rattle from source (on cache miss)
-        if: steps.rattle-cache.outputs.cache-hit != 'true'
-        run: |
-          mkdir -p ~/src
-          git clone https://github.com/anthropics/rattle.git ~/src/rattle
-          cd ~/src/rattle
-          if [ -n "${{ github.event.inputs.rattle_rev }}" ]; then
-            git checkout "${{ github.event.inputs.rattle_rev }}"
-          fi
-          ./bootstrap.sh > bootstrap.log 2>&1
-          cargo build --release -p antt-core --manifest-path antt/Cargo.toml
-
-      - name: Verify all 4 crates + antt-core --kernel both (zero cache, 0 crate axioms)
+      - name: Validate pinned Rattle commit SHA and build/verify official toolchain
         env:
-          RATTLE_SRC: /home/runner/src/rattle
-          RATTLE_LOGIC_TREE: /home/runner/coil_logic_tree
+          RATTLE_REV: ${{ inputs.rattle_rev }}
+          RATTLE_SRC: /tmp/official-rattle
         run: |
+          set -euo pipefail
+          if ! printf '%s' "$RATTLE_REV" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "ERROR: rattle_rev must be a 40-char lowercase hex SHA, got: $RATTLE_REV" >&2
+            exit 1
+          fi
+          if [ ! -x "$RATTLE_SRC/rattle/build/rattle" ] || [ ! -x "$RATTLE_SRC/antt/target/release/antt-core" ]; then
+            rm -rf "$RATTLE_SRC"
+            git clone https://github.com/anthropics/rattle.git "$RATTLE_SRC"
+            git -C "$RATTLE_SRC" checkout --detach "$RATTLE_REV"
+            if ! (cd "$RATTLE_SRC" && ./bootstrap.sh > bootstrap.log 2>&1); then
+              echo "=== bootstrap.sh failed; last 100 lines ===" >&2
+              tail -n 100 "$RATTLE_SRC/bootstrap.log" >&2 || true
+              exit 1
+            fi
+            cargo build --release -p antt-core --manifest-path "$RATTLE_SRC/antt/Cargo.toml"
+          fi
           chmod +x scripts/verify_all_proofs.sh
-          ./scripts/verify_all_proofs.sh
+          RATTLE_SRC="$RATTLE_SRC" ./scripts/verify_all_proofs.sh
