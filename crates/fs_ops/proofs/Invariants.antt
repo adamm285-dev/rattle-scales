@@ -1,0 +1,26 @@
+-- Loop invariants & termination measures for crates/fs_ops/src/lib.rt (scales_fs, 0 axioms)
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ⊤, ◌-◌, ◌≤◌
+from Rattle.scales_fs.crate.given use
+    split_rel_cache_parts-given,
+    join_norm_parts-given,
+    query_rlimit_as-given
+
+abbrev pub split_rel_cache_parts {𝓁} : split_rel_cache_parts-given {𝓁, _}
+split_rel_cache_parts = record {
+    loop-i = λ now. now.i ≤ length now.rel_cache.now;
+    loop-i-measure = λ now. length now.rel_cache - now.i
+}
+
+abbrev pub join_norm_parts {𝓁} : join_norm_parts-given {𝓁, _}
+join_norm_parts = record {
+    loop-k = λ now. now.k ≤ length now.norm_parts.now;
+    loop-k-measure = λ now. length now.norm_parts - now.k
+}
+
+abbrev pub query_rlimit_as {𝓁} : query_rlimit_as-given {𝓁, _}
+query_rlimit_as = record {
+    loop-i = λ now. now.i ≤ 8
+}

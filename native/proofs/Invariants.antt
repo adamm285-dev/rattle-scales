@@ -1,0 +1,80 @@
+-- Loop invariants & termination measures for native/src/main.rt (scales_native)
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ⊤, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.scales_native.crate.given use
+    build_argv_blob-given,
+    find_dir_index-given,
+    find_alias_target_idx-given,
+    resolve_crate_deps_strict-given,
+    resolve_all_workspace_deps-given,
+    hash_inline_multi_crate_workspace-given,
+    hash_per_crate_workspace-given,
+    load_and_verify_workspace-given
+
+abbrev pub build_argv_blob {𝓁} : build_argv_blob-given {𝓁, _}
+build_argv_blob = record {
+    loop-i = λ now. now.i ≤ length now.extra_args.now;
+    loop-i-measure = λ now. length now.extra_args - now.i;
+    loop-k = λ now. now.k ≤ length now.arg.now;
+    loop-k-measure = λ now. length now.arg - now.k
+}
+
+abbrev pub find_dir_index {𝓁} : find_dir_index-given {𝓁, _}
+find_dir_index = record {
+    loop-k = λ now. now.k ≤ length now.crate_dirs.now;
+    loop-k-measure = λ now. length now.crate_dirs - now.k
+}
+
+abbrev pub find_alias_target_idx {𝓁} : find_alias_target_idx-given {𝓁, _}
+find_alias_target_idx = record {
+    loop-ai = λ now. now.ai ≤ length now.aliases.now;
+    loop-ai-measure = λ now. length now.aliases - now.ai
+}
+
+abbrev pub resolve_crate_deps_strict {𝓁} : resolve_crate_deps_strict-given {𝓁, _}
+resolve_crate_deps_strict = record {
+    loop-dj = λ now. now.dj ≤ length now.dlist.now;
+    loop-dj-measure = λ now. length now.dlist - now.dj
+}
+
+abbrev pub resolve_all_workspace_deps {𝓁} : resolve_all_workspace_deps-given {𝓁, _}
+resolve_all_workspace_deps = record {
+    loop-cj = λ now. (now.cj ≤ length now.crates.old) × (length now.crates.old ≡ length now.args.crates.old);
+    loop-cj-measure = λ now. length now.crates - now.cj
+}
+
+abbrev pub hash_inline_multi_crate_workspace {𝓁} : hash_inline_multi_crate_workspace-given {𝓁, _}
+hash_inline_multi_crate_workspace = record {
+    loop-c0 = λ now. (now.c0 ≤ length now.crates.old) × (length now.per_crate_tokens ≡ now.c0);
+    loop-fi = λ now. (now.fi ≤ length now.files) × (length now.per_crate_tokens ≡ length now.crates.old);
+    loop-c1 = λ now. (now.c1 ≤ length now.crates.old) × (length now.crates.old ≡ length now.args.crates.old)
+}
+
+abbrev pub hash_per_crate_workspace {𝓁} : hash_per_crate_workspace-given {𝓁, _}
+hash_per_crate_workspace = record {
+    loop-ci = λ now. (now.ci ≤ length now.crates.old) × (length now.crates.old ≡ length now.args.crates.old);
+    loop-other = λ now. (now.other ≤ length now.crate_dirs.now) × (now.ci < length now.crates.old) × (length now.crates.old ≡ length now.args.crates.old)
+}
+
+abbrev pub load_and_verify_workspace {𝓁} : load_and_verify_workspace-given {𝓁, _}
+load_and_verify_workspace = record {
+    loop-i0 = λ now.
+        (now.i0 ≤ length now.root_parsed.crates)
+        × (length now.crates ≡ now.i0)
+        × (length now.dep_names ≡ length now.crates)
+        × (length now.crate_dirs ≡ length now.crates)
+        × (length now.dep_alias_dirs ≡ length now.crates);
+    loop-q_idx = λ now.
+        (length now.crates ≤ 64)
+        × (length now.dep_names ≡ length now.crates)
+        × (length now.crate_dirs ≡ length now.crates)
+        × (length now.dep_alias_dirs ≡ length now.crates);
+    loop-di = λ now.
+        (now.di ≤ length now.parsed.crates)
+        × (length now.crates ≤ 64)
+        × (length now.dep_names ≡ length now.crates)
+        × (length now.crate_dirs ≡ length now.crates)
+        × (length now.dep_alias_dirs ≡ length now.crates)
+}

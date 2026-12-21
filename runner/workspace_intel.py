@@ -47,7 +47,9 @@ AXIOM_FORGERY_CHARS = frozenset(
         "\u000b",
         "\u000c",
         "\u0085",
+        "\u00a0",
         "\u00ad",
+        "\u034f",
         "\u061c",
         "\u200b",
         "\u200c",
@@ -61,11 +63,19 @@ AXIOM_FORGERY_CHARS = frozenset(
         "\u202c",
         "\u202d",
         "\u202e",
+        "\u2060",
+        "\u2061",
+        "\u2062",
+        "\u2063",
+        "\u2064",
         "\u2066",
         "\u2067",
         "\u2068",
         "\u2069",
+        "\u3164",
+        *(chr(cp) for cp in range(0xFE00, 0xFE10)),
         "\ufeff",
+        *(chr(cp) for cp in range(0xE0000, 0xE0080)),
     }
 )
 ANTT_NOISE_TOKENS = frozenset(
@@ -160,7 +170,24 @@ BIDI_TROJAN_CONTROLS = frozenset(
         "\u2069",
     }
 )
-SUSPICIOUS_UNICODE_CONTROLS = BIDI_TROJAN_CONTROLS | frozenset({"\u200b", "\u200c", "\u200d", "\ufeff"})
+SUSPICIOUS_UNICODE_CONTROLS = BIDI_TROJAN_CONTROLS | frozenset(
+    {
+        "\u00a0",
+        "\u034f",
+        "\u200b",
+        "\u200c",
+        "\u200d",
+        "\u2060",
+        "\u2061",
+        "\u2062",
+        "\u2063",
+        "\u2064",
+        "\u3164",
+        "\ufeff",
+        *(chr(cp) for cp in range(0xFE00, 0xFE10)),
+        *(chr(cp) for cp in range(0xE0000, 0xE0080)),
+    }
+)
 
 
 @dataclass(frozen=True)

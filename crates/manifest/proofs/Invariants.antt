@@ -1,0 +1,412 @@
+-- Loop invariants & termination measures for crates/manifest/src/lib.rt (0 axioms)
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+from Rattle.scales_manifest.crate.given use
+    split_lines-given,
+    trim_ascii-given,
+    strip_toml_comment-given,
+    has_triple_quote-given,
+    path_starts_with_skip_dir-given,
+    matches_n_hashes-given,
+    try_raw_string_opener-given,
+    try_char_literal_len-given,
+    push_n_spaces-given,
+    strip_rt_line-given,
+    strip_antt_comments_line-given,
+    has_closing_antt_comment-given,
+    strip_antt_block_comments_bytes-given,
+    starts_with-given,
+    ends_with-given,
+    sort_byte_vecs-given,
+    format_u64_decimal-given,
+    join_posix_path-given,
+    find_key_value_start-given,
+    has_quoted_or_dotted_toml_key-given,
+    extract_quoted_value-given,
+    extract_toml_string_value-given,
+    extract_any_string_or_bare_value-given,
+    collect_quoted_items_until_close-given,
+    extract_bool_value-given,
+    extract_dep_key-given,
+    split_ws_tokens-given,
+    parse_u64_ascii-given,
+    is_hex_sha64-given,
+    push_normalized_clean_tokens-given,
+    append_spec_tokens_from_lines-given,
+    fnv1a_hex16-given,
+    find_crate_index-given,
+    crate_dir_prefix-given,
+    find_spec_owner-given,
+    match_at-given,
+    build_compact_stream-given,
+    preceded_by_non_clause_token-given,
+    has_rt_clause_inline_dash-given,
+    brace_body_is_vacuous-given,
+    skip_optional_clause_labels-given,
+    has_vacuous_clause_stream-given,
+    antt_eq_continues_on_next_line-given,
+    has_antt_vacuous_eq-given,
+    lint_spec_file_lines_mode-given,
+    clone_crate_info-given,
+    bytes_in_vec_list-given,
+    exe_basename_allowlisted-given,
+    push_cloned_vecs-given,
+    parse_manifest_lines-given,
+    apply_lockfile_lines-given,
+    parse_lockfile_pin_sha256_lines-given
+
+abbrev pub split_lines {𝓁} : split_lines-given {𝓁, _}
+split_lines = record {
+    loop-i = λ now. now.i ≤ length now.data.now;
+    loop-i-measure = λ now. length now.data - now.i
+}
+
+abbrev pub trim_ascii {𝓁} : trim_ascii-given {𝓁, _}
+trim_ascii = record {
+    loop-lo = λ now. now.lo ≤ now.n;
+    loop-lo-measure = λ now. now.n - now.lo;
+    loop-hi = λ now. (now.lo ≤ now.hi) × (now.hi ≤ now.n);
+    loop-hi-measure = λ now. now.hi - now.lo;
+    loop-i = λ now. (now.i ≤ now.hi) × (now.hi ≤ now.n);
+    loop-i-measure = λ now. now.hi - now.i
+}
+
+abbrev pub strip_toml_comment {𝓁} : strip_toml_comment-given {𝓁, _}
+strip_toml_comment = record {
+    loop-i = λ now. now.i ≤ length now.line.now;
+    loop-i-measure = λ now. length now.line - now.i
+}
+
+abbrev pub has_triple_quote {𝓁} : has_triple_quote-given {𝓁, _}
+has_triple_quote = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub path_starts_with_skip_dir {𝓁} : path_starts_with_skip_dir-given {𝓁, _}
+path_starts_with_skip_dir = record {
+    loop-i = λ now. (now.seg_start ≤ now.i) × (now.i ≤ now.n);
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub matches_n_hashes {𝓁} : matches_n_hashes-given {𝓁, _}
+matches_n_hashes = record {
+    loop-k = λ now. now.k ≤ now.hashes;
+    loop-k-measure = λ now. now.hashes - now.k
+}
+
+abbrev pub try_raw_string_opener {𝓁} : try_raw_string_opener-given {𝓁, _}
+try_raw_string_opener = record {
+    loop-p = λ now. (now.i < now.p) × (now.p ≤ now.n) × (now.hashes ≤ now.p);
+    loop-p-measure = λ now. now.n - now.p
+}
+
+abbrev pub try_char_literal_len {𝓁} : try_char_literal_len-given {𝓁, _}
+try_char_literal_len = record {
+    loop-p = λ now. (now.i + 3 ≤ now.p) × (now.p ≤ now.max_p) × (now.max_p ≤ now.n);
+    loop-p-measure = λ now. now.max_p - now.p
+}
+
+abbrev pub push_n_spaces {𝓁} : push_n_spaces-given {𝓁, _}
+push_n_spaces = record {
+    loop-k = λ now. now.k ≤ now.count;
+    loop-k-measure = λ now. now.count - now.k
+}
+
+abbrev pub strip_rt_line {𝓁} : strip_rt_line-given {𝓁, _}
+strip_rt_line = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub strip_antt_comments_line {𝓁} : strip_antt_comments_line-given {𝓁, _}
+strip_antt_comments_line = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub has_closing_antt_comment {𝓁} : has_closing_antt_comment-given {𝓁, _}
+has_closing_antt_comment = record {
+    loop-k = λ now. now.k ≤ now.n;
+    loop-k-measure = λ now. now.n - now.k
+}
+
+abbrev pub strip_antt_block_comments_bytes {𝓁} : strip_antt_block_comments_bytes-given {𝓁, _}
+strip_antt_block_comments_bytes = record {
+    loop-i = λ now. (now.i ≤ now.n) × (now.depth ≤ 1000000);
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub starts_with {𝓁} : starts_with-given {𝓁, _}
+starts_with = record {
+    loop-i = λ now. now.i ≤ length now.prefix.now;
+    loop-i-measure = λ now. length now.prefix - now.i
+}
+
+abbrev pub ends_with {𝓁} : ends_with-given {𝓁, _}
+ends_with = record {
+    loop-i = λ now. now.i ≤ length now.suffix.now;
+    loop-i-measure = λ now. length now.suffix - now.i
+}
+
+abbrev pub sort_byte_vecs {𝓁} : sort_byte_vecs-given {𝓁, _}
+sort_byte_vecs = record {
+    loop-i = λ now. (now.i ≤ now.n) × (length now.items.old ≡ now.n);
+    loop-i-measure = λ now. now.n - now.i;
+    loop-j = λ now. (now.j ≤ now.i) × (now.i < now.n) × (length now.items.old ≡ now.n);
+    loop-j-measure = λ now. now.j
+}
+
+abbrev pub format_u64_decimal {𝓁} : format_u64_decimal-given {𝓁, _}
+format_u64_decimal = record {
+    loop-v = λ now. ⊤;
+    loop-v-measure = λ now. now.v;
+    loop-i = λ now. now.i ≤ length now.rev;
+    loop-i-measure = λ now. now.i
+}
+
+abbrev pub join_posix_path {𝓁} : join_posix_path-given {𝓁, _}
+join_posix_path = record {
+    loop-base_end = λ now. now.base_end ≤ length now.base.now;
+    loop-base_end-measure = λ now. now.base_end;
+    loop-i = λ now. (now.i ≤ now.base_end) × (now.base_end ≤ length now.base.now);
+    loop-i-measure = λ now. now.base_end - now.i
+}
+
+abbrev pub find_key_value_start {𝓁} : find_key_value_start-given {𝓁, _}
+find_key_value_start = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-k = λ now. now.k ≤ now.klen;
+    loop-k-measure = λ now. now.klen - now.k;
+    loop-j = λ now. now.j ≤ now.n;
+    loop-j-measure = λ now. now.n - now.j;
+    loop-j-then-line-eq61 = λ now. now.j ≤ now.n;
+    loop-j-then-line-eq61-measure = λ now. now.n - now.j
+}
+
+abbrev pub has_quoted_or_dotted_toml_key {𝓁} : has_quoted_or_dotted_toml_key-given {𝓁, _}
+has_quoted_or_dotted_toml_key = record {
+    loop-i = λ now. (now.i ≤ now.n) × (now.brace_depth ≤ 1000) × (now.bracket_depth ≤ 1000);
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub extract_quoted_value {𝓁} : extract_quoted_value-given {𝓁, _}
+extract_quoted_value = record {
+    loop-j = λ now. now.j ≤ now.n;
+    loop-j-measure = λ now. now.n - now.j
+}
+
+abbrev pub extract_toml_string_value {𝓁} : extract_toml_string_value-given {𝓁, _}
+extract_toml_string_value = record {
+    loop-j = λ now. now.j ≤ now.n;
+    loop-j-measure = λ now. now.n - now.j
+}
+
+abbrev pub extract_any_string_or_bare_value {𝓁} : extract_any_string_or_bare_value-given {𝓁, _}
+extract_any_string_or_bare_value = record {
+    loop-j = λ now. now.j ≤ now.n;
+    loop-j-measure = λ now. now.n - now.j;
+    loop-j-2 = λ now. now.j ≤ now.n;
+    loop-j-2-measure = λ now. now.n - now.j
+}
+
+abbrev pub collect_quoted_items_until_close {𝓁} : collect_quoted_items_until_close-given {𝓁, _}
+collect_quoted_items_until_close = record {
+    loop-j = λ now. now.j ≤ now.n;
+    loop-j-measure = λ now. now.n - now.j;
+    loop-j-then-slice-eq39 = λ now. (now.j ≤ now.n) × (now.j-initial ≤ now.j);
+    loop-j-then-slice-eq39-measure = λ now. now.n - now.j
+}
+
+abbrev pub extract_bool_value {𝓁} : extract_bool_value-given {𝓁, _}
+extract_bool_value = record {
+    loop-k = λ now. now.k ≤ now.n;
+    loop-k-measure = λ now. now.n - now.k
+}
+
+abbrev pub extract_dep_key {𝓁} : extract_dep_key-given {𝓁, _}
+extract_dep_key = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-i-2 = λ now. now.i ≤ now.n;
+    loop-i-2-measure = λ now. now.n - now.i
+}
+
+abbrev pub split_ws_tokens {𝓁} : split_ws_tokens-given {𝓁, _}
+split_ws_tokens = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-i-2 = λ now. (now.i ≤ now.n) × (now.i-initial ≤ now.i);
+    loop-i-2-measure = λ now. now.n - now.i;
+    loop-i-3 = λ now. (now.i ≤ now.n) × (now.i-initial ≤ now.i);
+    loop-i-3-measure = λ now. now.n - now.i
+}
+
+abbrev pub parse_u64_ascii {𝓁} : parse_u64_ascii-given {𝓁, _}
+parse_u64_ascii = record {
+    loop-i = λ now. now.i ≤ length now.tok.now;
+    loop-i-measure = λ now. length now.tok - now.i
+}
+
+abbrev pub is_hex_sha64 {𝓁} : is_hex_sha64-given {𝓁, _}
+is_hex_sha64 = record {
+    loop-i = λ now. now.i ≤ 64;
+    loop-i-measure = λ now. 64 - now.i
+}
+
+abbrev pub push_normalized_clean_tokens {𝓁} : push_normalized_clean_tokens-given {𝓁, _}
+push_normalized_clean_tokens = record {
+    loop-i = λ now. now.i ≤ length now.stripped.now;
+    loop-i-measure = λ now. length now.stripped - now.i
+}
+
+abbrev pub append_spec_tokens_from_lines {𝓁} : append_spec_tokens_from_lines-given {𝓁, _}
+append_spec_tokens_from_lines = record {
+    loop-sl = λ now. now.sl ≤ length now.spec_lines.now;
+    loop-sl-measure = λ now. length now.spec_lines - now.sl
+}
+
+abbrev pub fnv1a_hex16 {𝓁} : fnv1a_hex16-given {𝓁, _}
+fnv1a_hex16 = record {
+    loop-i = λ now. now.i ≤ length now.data.now;
+    loop-i-measure = λ now. length now.data - now.i;
+    loop-idx = λ now. now.idx ≤ 16;
+    loop-idx-measure = λ now. 16 - now.idx
+}
+
+abbrev pub find_crate_index {𝓁} : find_crate_index-given {𝓁, _}
+find_crate_index = record {
+    loop-i = λ now. now.i ≤ length now.crates.now;
+    loop-i-measure = λ now. length now.crates - now.i
+}
+
+abbrev pub crate_dir_prefix {𝓁} : crate_dir_prefix-given {𝓁, _}
+crate_dir_prefix = record {
+    loop-n = λ now. now.i ≤ now.n;
+    loop-n-measure = λ now. now.n - now.i;
+    loop-k = λ now. (now.k ≤ now.i + 1) × (now.i < now.n);
+    loop-k-measure = λ now. (now.i + 1) - now.k
+}
+
+abbrev pub find_spec_owner {𝓁} : find_spec_owner-given {𝓁, _}
+find_spec_owner = record {
+    loop-c = λ now. (now.c ≤ length now.crates.now) × (now.best < length now.crates.now);
+    loop-c-measure = λ now. length now.crates - now.c
+}
+
+abbrev pub match_at {𝓁} : match_at-given {𝓁, _}
+match_at = record {
+    loop-k = λ now. now.k ≤ now.pn;
+    loop-k-measure = λ now. now.pn - now.k
+}
+
+abbrev pub build_compact_stream {𝓁} : build_compact_stream-given {𝓁, _}
+build_compact_stream = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub preceded_by_non_clause_token {𝓁} : preceded_by_non_clause_token-given {𝓁, _}
+preceded_by_non_clause_token = record {
+    loop-p = λ now. now.p ≤ length now.buf.now;
+    loop-p-measure = λ now. now.p;
+    loop-start = λ now. (now.start ≤ now.p) × (now.p ≤ length now.buf.now);
+    loop-start-measure = λ now. now.start
+}
+
+abbrev pub has_rt_clause_inline_dash {𝓁} : has_rt_clause_inline_dash-given {𝓁, _}
+has_rt_clause_inline_dash = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-p = λ now. now.p ≤ now.n;
+    loop-p-measure = λ now. now.n - now.p;
+    loop-q = λ now. (now.q ≤ now.n) × (now.depth ≤ 1000);
+    loop-q-measure = λ now. now.n - now.q
+}
+
+abbrev pub brace_body_is_vacuous {𝓁} : brace_body_is_vacuous-given {𝓁, _}
+brace_body_is_vacuous = record {
+    loop-p = λ now. ⊤;
+    loop-p-measure = λ now. now.n - now.p
+}
+
+abbrev pub skip_optional_clause_labels {𝓁} : skip_optional_clause_labels-given {𝓁, _}
+skip_optional_clause_labels = record {
+    loop-p = λ now. now.p ≤ now.n;
+    loop-p-measure = λ now. now.n - now.p
+}
+
+abbrev pub has_vacuous_clause_stream {𝓁} : has_vacuous_clause_stream-given {𝓁, _}
+has_vacuous_clause_stream = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub antt_eq_continues_on_next_line {𝓁} : antt_eq_continues_on_next_line-given {𝓁, _}
+antt_eq_continues_on_next_line = record {
+    loop-k = λ now. now.k ≤ now.n;
+    loop-k-measure = λ now. now.n - now.k
+}
+
+abbrev pub has_antt_vacuous_eq {𝓁} : has_antt_vacuous_eq-given {𝓁, _}
+has_antt_vacuous_eq = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-p = λ now. ⊤;
+    loop-p-measure = λ now. now.n - now.p
+}
+
+abbrev pub lint_spec_file_lines_mode {𝓁} : lint_spec_file_lines_mode-given {𝓁, _}
+lint_spec_file_lines_mode = record {
+    loop-i = λ now. now.i ≤ length now.lines.now;
+    loop-i-measure = λ now. length now.lines - now.i
+}
+
+abbrev pub clone_crate_info {𝓁} : clone_crate_info-given {𝓁, _}
+clone_crate_info = record {
+    loop-i = λ now. now.i ≤ length now.c.now.deps;
+    loop-i-measure = λ now. length now.c.deps - now.i
+}
+
+abbrev pub bytes_in_vec_list {𝓁} : bytes_in_vec_list-given {𝓁, _}
+bytes_in_vec_list = record {
+    loop-i = λ now. now.i ≤ length now.list.now;
+    loop-i-measure = λ now. length now.list - now.i
+}
+
+abbrev pub exe_basename_allowlisted {𝓁} : exe_basename_allowlisted-given {𝓁, _}
+exe_basename_allowlisted = record {
+    loop-i = λ now. (now.i ≤ length now.exe.now) × (now.last_slash < length now.exe.now);
+    loop-i-measure = λ now. length now.exe - now.i
+}
+
+abbrev pub push_cloned_vecs {𝓁} : push_cloned_vecs-given {𝓁, _}
+push_cloned_vecs = record {
+    loop-k = λ now. now.k ≤ length now.src.now;
+    loop-k-measure = λ now. length now.src - now.k
+}
+
+abbrev pub parse_manifest_lines {𝓁} : parse_manifest_lines-given {𝓁, _}
+parse_manifest_lines = record {
+    loop-mi = λ now.
+        (now.mi ≤ length now.manifest_lines.now)
+        × (length now.crates ≤ now.max_crates)
+        × (length now.dep_names ≡ length now.crates)
+        × (length now.dep_paths ≡ length now.crates);
+    loop-mi-measure = λ now. length now.manifest_lines - now.mi
+}
+
+abbrev pub apply_lockfile_lines {𝓁} : apply_lockfile_lines-given {𝓁, _}
+apply_lockfile_lines = record {
+    loop-li = λ now. (now.li ≤ length now.lock_lines.now) × (length now.crates.old ≡ length now.args.crates.old);
+    loop-li-measure = λ now. length now.lock_lines - now.li
+}
+
+abbrev pub parse_lockfile_pin_sha256_lines {𝓁} : parse_lockfile_pin_sha256_lines-given {𝓁, _}
+parse_lockfile_pin_sha256_lines = record {
+    loop-i = λ now. now.i ≤ length now.lines.now;
+    loop-i-measure = λ now. length now.lines - now.i
+}

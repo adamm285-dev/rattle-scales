@@ -9,6 +9,7 @@ import shlex
 import sys
 from pathlib import Path
 
+from runner.attest import run_proved_source_gate
 from runner.os_layer import _is_symlink_or_junction
 from runner.workspace_intel import (
     _attr_enables_rust_dialect,
@@ -23,14 +24,16 @@ from sdcs_ext.red_audit import (
 )
 
 MAX_AUDIT_FILE_BYTES = 2 * 1024 * 1024
-VACUOUS_EQ_RE = re.compile(r"=\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*$")
-VACUOUS_BRACE_RE = re.compile(r"\{\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*\}")
-VACUOUS_BOT_REQ_RE = re.compile(r"\brequires\s*\{\s*\(*\s*⊥\s*\)*\s*\}")
+VACUOUS_EQ_RE = re.compile(r"=\s*\(*\s*(?:⊤|¬\s*⊥)(?:\s*×\s*\(*\s*(?:⊤|¬\s*⊥)\s*\)*)*\s*\)*\s*$")
+VACUOUS_BRACE_RE = re.compile(r"\{\s*\(*\s*(?:⊤|¬\s*⊥)(?:\s*×\s*\(*\s*(?:⊤|¬\s*⊥)\s*\)*)*\s*\)*\s*\}")
+VACUOUS_BOT_REQ_RE = re.compile(
+    r"\b(?:requires|total_if)(?:\s+[A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?)?\s*\{\s*\(*\s*(?:⊥|¬\s*⊤)(?:\s*×\s*\(*\s*(?:⊥|¬\s*⊤)\s*\)*)*\s*\)*\s*\}"
+)
 MULTILINE_VACUOUS_BLOCK_RE = re.compile(
-    r"\b(?:ensures(?:\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s+[A-Za-z_][A-Za-z0-9_]*)?|requires|panics_only_if)\s*\{\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*\}",
+    r"\b(?:ensures(?:\s+[A-Za-z_][A-Za-z0-9_]*)?(?:\s+[A-Za-z_][A-Za-z0-9_]*)?|requires(?:\s+[A-Za-z_][A-Za-z0-9_]*)?|panics_only_if(?:\s+[A-Za-z_][A-Za-z0-9_]*)?)\s*\{\s*\(*\s*(?:⊤|¬\s*⊥)(?:\s*×\s*\(*\s*(?:⊤|¬\s*⊥)\s*\)*)*\s*\)*\s*\}",
     re.DOTALL,
 )
-MULTILINE_VACUOUS_EQ_RE = re.compile(r"=\s*\n\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*(?:\n|$)")
+MULTILINE_VACUOUS_EQ_RE = re.compile(r"=\s*\n\s*\(*\s*(?:⊤|¬\s*⊥)(?:\s*×\s*\(*\s*(?:⊤|¬\s*⊥)\s*\)*)*\s*\)*\s*(?:\n|$)")
 SHADOW_UNPAREN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+([A-Z][A-Z0-9_]+)(?![A-Za-z0-9_.:])")
 SHADOW_BIND_PAREN_RE = re.compile(
     r"(?:(?:\blet|\bif\s+let)\s+[^=\n]*|^\s*\|?\s*|=>\s*|\bmatch\b[^;\n]*)(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s*\(\s*([A-Z][A-Z0-9_]+)\s*\)"
@@ -45,15 +48,15 @@ PATTERN_QUOTED_TRAP_RE = re.compile(r"(?<![A-Za-z0-9_])(?:Some|Ok|Err)\s+(?:'[^'
 UNSAFE_BLOCK_RE = re.compile(r"(?<![A-Za-z0-9_])unsafe\s*\{")
 EXTERN_ABI_RE = re.compile(r"(?<![A-Za-z0-9_])extern\s+\"")
 OOM_ESCAPE_RE = re.compile(r"\b(?:from_elem\s*\([^)]*,\s*(?:!0(?:usize)?|usize::MAX)\s*\)|out_of_memory\s*\(\s*\))")
-HASHMAP_FIXED_SEED_RE = re.compile(r"\b(?:HashMap|HashSet)\s*::\s*new\s*\(\s*\)")
+HASHMAP_FIXED_SEED_RE = re.compile(r"\b(?:HashMap|HashSet)\s*::\s*(?:<[^>;\n]*>\s*::\s*)?new\s*\(\s*\)")
 FORBID_UNSAFE_RE = re.compile(r"#!?\s*\[\s*forbid\s*\(\s*unsafe_code\s*\)\s*\]")
 CLAUSE_HEAD_RE = re.compile(
     r"\b(requires|ensures|always|spec|total_if|panics_only_if|canceled|ghost)"
     r"(?:\s+([A-Za-z_][A-Za-z0-9_]*(?:\s+[A-Za-z_][A-Za-z0-9_]*)?))?\s*\{"
 )
 _NON_CLAUSE_PREFIX_RE = re.compile(r"(?:\b(?:if|while|match|return|let)\s*|(?:&&|\|\||!|=|\(|,|:)\s*)$")
-_VACUOUS_TOP_ONLY_RE = re.compile(r"^\s*\(*\s*⊤(?:\s*×\s*\(*\s*⊤\s*\)*)*\s*\)*\s*$")
-_VACUOUS_BOT_ONLY_RE = re.compile(r"^\s*\(*\s*⊥\s*\)*\s*$")
+_VACUOUS_TOP_ONLY_RE = re.compile(r"^\s*\(*\s*(?:⊤|¬\s*⊥)(?:\s*×\s*\(*\s*(?:⊤|¬\s*⊥)\s*\)*)*\s*\)*\s*$")
+_VACUOUS_BOT_ONLY_RE = re.compile(r"^\s*\(*\s*(?:⊥|¬\s*⊤)(?:\s*×\s*\(*\s*(?:⊥|¬\s*⊤)\s*\)*)*\s*\)*\s*$")
 FN_KEYWORD_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 SPACELESS_OP_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:[A-Za-z_][A-Za-z0-9_]*\+[A-Za-z0-9_]+|[0-9]+\+[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*∷\[)"
@@ -92,10 +95,11 @@ CI_SEVERITY_HIT_RE = re.compile(
 def _read_bounded_audit_file(path: Path) -> str:
     if _is_symlink_or_junction(path):
         raise ValueError(f"scales audit: refusing symlink or junction input: {path}")
-    size = path.stat().st_size
-    if size > MAX_AUDIT_FILE_BYTES:
+    with path.open("rb") as fh:
+        raw = fh.read(MAX_AUDIT_FILE_BYTES + 1)
+    if len(raw) > MAX_AUDIT_FILE_BYTES:
         raise ValueError(f"scales audit: input file exceeds {MAX_AUDIT_FILE_BYTES} bytes: {path}")
-    return path.read_text(encoding="utf-8")
+    return raw.decode("utf-8")
 
 
 def _strip_rt_comments_keep_strings(text: str) -> str:
@@ -426,10 +430,14 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
                     )
             if kind == "spec" and re.search(r"\brequires\b", body) and re.search(r"\bensures\b", body):
                 findings.append("SILENT_TOTAL_DROP: `spec { ... requires ... ensures ... }` overrides crate-level `#![total]`/`#![never_panics]`")
+            if kind == "requires" and _VACUOUS_BOT_ONLY_RE.match(_strip_antt_comments(body)):
+                findings.append("VACUOUS_SPEC: `requires { ⊥ }` makes function precondition unsatisfiable")
             if kind == "total_if" and _VACUOUS_BOT_ONLY_RE.match(_strip_antt_comments(body)):
                 findings.append("VACUOUS_SPEC: `total_if { ⊥ }` voids termination guarantee")
             if kind == "panics_only_if" and _VACUOUS_TOP_ONLY_RE.match(_strip_antt_comments(body)):
                 findings.append("VACUOUS_SPEC: `panics_only_if { ⊤ }` allows unconditional panic")
+            if kind == "ensures" and _VACUOUS_TOP_ONLY_RE.match(_strip_antt_comments(body)):
+                findings.append("VACUOUS_SPEC: `ensures { ⊤ }` / `ensures { ¬ ⊥ }` postcondition is vacuous")
             if (qual == "io" or qual.startswith("io ")) and owner_name and owner_name != "main":
                 if kind in ("requires", "ensures"):
                     fn_io_req_ens[owner_name] = True
@@ -443,6 +451,13 @@ def scan_layer_a(spec_text: str, filename: str = "") -> list[str]:
                 )
         if CLOSURE_MACRO_CONTRACT_RE.search(joined):
             findings.append("CLOSURE_CONTRACT_IN_MACRO: closure contract inside macro call is silently dropped if macro discards argument")
+
+    proved_tags = run_proved_source_gate(spec_text.encode("utf-8", errors="surrogatepass"), is_antt=is_antt)
+    if proved_tags:
+        existing_blob = "\n".join(findings)
+        for tag in proved_tags:
+            if tag not in existing_blob:
+                findings.append(f"{tag}: flagged by 0-axiom proved scales_cli source security gate")
     return findings
 
 

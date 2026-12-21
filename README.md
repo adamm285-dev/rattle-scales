@@ -16,7 +16,7 @@
 
 Scales takes a multi-crate [Rattle](https://github.com/anthropics/rattle) workspace (`Scales.toml`, `Scales.lock`, `.rt` / `.rs` sources, and AnTT proofs), computes a formally proved build and cache-purge plan without Bazel, executes it across Linux, WSL2, or Docker, and emits machine-checked attestations and spec-audit reports.
 
-> **Honest Scope:** Rattle proves `code == spec`. Scales proves the build plan, topological library order, stale-cache purge invariant, and zero-axiom trust closure. No prover can establish `spec == human intent`, so `scales audit` and `scales diff --prove` test specs directly with semantic mutations, whole-body degenerate cheats, contract-inclusion proofs, and cold adversarial review packets.
+> **Honest Scope (`v0.4` Minimal-TCB):** Rattle proves `code == spec`. Scales proves its own wire CLI (`scales-core-linux-x86_64`, `306 KB` static-pie ELF, **0 axioms**, `478,322` items dual-kernel checked + `1,413,462` verdict items including `Program.oantt`), its build planner, ELF64/source security gates (`scales_audit`), manifest/lexer engine (`scales_manifest`), and Linux filesystem layer (`scales_fs`), and compiles `scales-native-linux-x86_64` (`1.6 MB` static-pie ELF passing its own `audit-elf`, `485,756` items dual-kernel checked + `1,421,338` verdict items) via `rattle verdict -O3 --whole-program` with only **1 declared C axiom** (`scales_spawn_wait`, because upstream Rattle refuses `fork`/`execve`/`wait4`). No prover can establish `spec == human intent`, so `scales audit` and `scales diff --prove` test specs directly with semantic mutations, whole-body degenerate cheats, contract-inclusion proofs, and cold adversarial review packets.
 
 ```bash
 pip install rattle-scales        # installs both `scales` and `rattle-scales` (zero third-party deps)
@@ -54,7 +54,7 @@ uvx rattle-scales env-check
 uvx rattle-scales verify-gates
 ```
 
-Zero-Python prebuilt Linux x86-64 binaries (`scales-native-linux-x86_64`, `scales-core-linux-x86_64`, and `SHA256SUMS.txt`) are attached to [GitHub Releases](https://github.com/adamm285-dev/rattle-scales/releases/latest):
+Zero-Python prebuilt Linux x86-64 verdict binaries (`scales-core-linux-x86_64` with **0 axioms**, `scales-native-linux-x86_64` with **1 declared C axiom** + `scales-native.axioms`, and `SHA256SUMS.txt`) are attached to [GitHub Releases](https://github.com/adamm285-dev/rattle-scales/releases/latest):
 
 ```bash
 # Download and verify standalone Linux x86-64 binaries from the latest release
@@ -62,6 +62,8 @@ curl -fsSLO https://github.com/adamm285-dev/rattle-scales/releases/latest/downlo
 curl -fsSLO https://github.com/adamm285-dev/rattle-scales/releases/latest/download/SHA256SUMS.txt
 sha256sum --ignore-missing -c SHA256SUMS.txt && chmod +x scales-native-linux-x86_64
 ./scales-native-linux-x86_64 plan .
+./scales-native-linux-x86_64 audit-elf ./scales-native-linux-x86_64
+./scales-native-linux-x86_64 audit-source core/src/lib.rt
 ```
 
 Representative output on a clean workspace:
@@ -82,7 +84,7 @@ In [examples/scales_showcase/](https://github.com/adamm285-dev/rattle-scales/tre
 
 ![The 3-Layer Verification Boundary Matrix](https://raw.githubusercontent.com/adamm285-dev/rattle-scales/main/docs/assets/slide_boundary_matrix.jpg)
 
-Scales v0.3 attacks weak specs on two fronts before human review:
+Scales v0.4 attacks weak specs on two fronts before human review:
 
 ```bash
 # Inject operator flips + whole-body cheats (return 0, 1, false, None, Vec::new(), echo param)
@@ -99,9 +101,9 @@ When a function's surface `ensures` clause stays identical while a helper defini
 
 ![The 5-Step Rattle Proof Audit Checklist](https://raw.githubusercontent.com/adamm285-dev/rattle-scales/main/docs/assets/slide_audit_checklist.jpg)
 
-`scales attest --run-kernel --strict` separates what a workspace declares, what Scales observes on disk, and what the independent dual kernel (`antt-core --kernel both --hashes`) actually certifies. It emits a 5-state non-conflating verdict (`VERIFIED`, `CONDITIONAL`, `FAILED`, `UNCHECKED`, or `INCONCLUSIVE`) backed by pure-Python ELF64 linkage/NX/W^X inspection, source-to-artifact TOCTOU hashing, cache completeness and oldest-file mtime freshness checks, and `Scales.lock` toolchain pinning (`rattle_toolchain_sha256`, `checked_logic_sha256`, `antt_core_sha256`).
+`scales attest --run-kernel --strict` separates what a workspace declares, what Scales observes on disk, and what the independent dual kernel (`antt-core --kernel both --hashes`) actually certifies. It emits a 5-state non-conflating verdict (`VERIFIED`, `CONDITIONAL`, `FAILED`, `UNCHECKED`, or `INCONCLUSIVE`) backed by ELF64 linkage/NX/W^X inspection (using pure Python on cross-platform `pip install` or delegating fail-closed to a locally installed/SHA-256-pinned 0-axiom `scales_cli` on Linux), source-to-artifact TOCTOU hashing, cache completeness and oldest-file mtime freshness checks, and `Scales.lock` toolchain pinning (`rattle_toolchain_sha256`, `checked_logic_sha256`, `antt_core_sha256`).
 
-## CLI Reference (v0.3)
+## CLI Reference (v0.4)
 
 | Command | Purpose |
 | :--- | :--- |
@@ -126,11 +128,18 @@ Rattle's standard library does not expose `fork` or `execve`, and linking C or P
 
 | Layer | Path | Role and Verification Status |
 | :--- | :--- | :--- |
-| Verified Planner Core | [`core/`](https://github.com/adamm285-dev/rattle-scales/tree/main/core) | Pure `#[total]` Rattle library (`scales_core`, 38 `pub fn`s proved across `contracts`, `theorem`, `typing` in `0.87s`, and `antt-core --kernel both` with `0` crate axioms) plus thin `#[unconfined]` stdio wire wrapper (`scales_cli`). |
-| Proved Standard Pack | [`crates/`](https://github.com/adamm285-dev/rattle-scales/tree/main/crates) | Reusable 0-axiom `#[total]` crates: `scales_u128`, FIPS 180-4 `scales_sha256`, Yellow Paper canonical `scales_eth_rlp`, and `-O3 --whole-program` `std_pack_verify`. On 1,000,001 chained SHA-256 hashes (Ryzen 7 7800X3D WSL2), proved `verdict -O3 --whole-program` (`115 KB` ELF) ran in `205.48 ms` median vs. `rustc 1.99.0-nightly -C opt-level=3` (`4.4 MB` ELF) at `300.17 ms` median. |
-| Native Linux Runner | [`native/`](https://github.com/adamm285-dev/rattle-scales/tree/main/native) | Standalone `scales-native` binary requiring zero Python on Linux. Links proved `scales_core` and `scales_sha256` with pure Rattle `fs_ops.rt` and one audited C shim (`native/c/spawn_shim.c`: `O_NOFOLLOW` write-sealed `memfd` + constant-time SHA-256 check before `fexecve`). |
-| Host OS Runner & Policy | [`runner/`](https://github.com/adamm285-dev/rattle-scales/tree/main/runner) | Cross-platform bridge (`native`, `wsl`, `docker`), RAM-capped parallel DAG executor (`--jobs N`), hermetic compiler env (`LANG=C`, `LC_ALL=C`, `TZ=UTC`, relative paths), zero-checkout git export, origin isolation, `[policy] call_site_proof`, `[[revisions]]`, and factored attestation. |
+| Verified Core & Wire CLI | [`core/`](https://github.com/adamm285-dev/rattle-scales/tree/main/core) | Pure `#[total]` `scales_core` (`38` `pub fn`s) plus end-to-end proved `scales_cli` (`306 KB` static-pie x86-64 ELF via `./bootstrap.sh` `rattle verdict -O3 --whole-program`, **0 crate axioms**, **0 foreign axioms**, `478,322` items verified by `antt-core --kernel both --hashes` + `1,413,462` items including `scales_cli.cache/Program.oantt`, zero `--unproved`). |
+| Proved Shared & Standard Pack Crates | [`crates/`](https://github.com/adamm285-dev/rattle-scales/tree/main/crates) | Six reusable 0-axiom zero-FFI crates: `scales_manifest` (TOML/lockfile/stateful Rust+Rattle+AnTT lexer/vacuity-lint/contract-hash), `scales_audit` (ELF64 static/NX/W^X, strict ASCII `.verdict.axioms`, Trojan-Source/homoglyph/Layer-A scanner), `scales_fs` (TOCTOU-bounded Linux `std::fs` + `prlimit64`), `scales_u128`, FIPS 180-4 `scales_sha256`, Yellow Paper canonical `scales_eth_rlp`, plus `-O3 --whole-program` `std_pack_verify`. |
+| Minimal-TCB Native Linux Runner | [`native/`](https://github.com/adamm285-dev/rattle-scales/tree/main/native) | Standalone `scales-native` (`1.6 MB` static-pie ELF passing its own `audit-elf`, zero Python on Linux) compiled via `./native/build_native.sh` `rattle verdict -O3 --whole-program --image` (`485,756` items dual-kernel checked + `1,421,338` items including `scales-native.cache/Program.oantt`, zero `--unproved`). Links 5 zero-FFI proved crates + proved `scales_native` with only **1 declared C axiom** (`native/c/spawn_shim.c::scales_spawn_wait`: `O_NOFOLLOW` write-sealed `memfd` + constant-time SHA-256 check before `fexecve`). Includes `plan`, `check`, `purge-plan`, `hash`, `audit-elf`, `audit-source`, and `exec`. |
+| Host OS Runner & Policy | [`runner/`](https://github.com/adamm285-dev/rattle-scales/tree/main/runner) | Cross-platform bridge (`native`, `wsl`, `docker`), RAM-capped parallel DAG executor (`--jobs N`), hermetic compiler env (`LANG=C`, `LC_ALL=C`, `TZ=UTC`, relative paths), zero-checkout git export, origin isolation, `[policy] call_site_proof`, `[[revisions]]`, and factored attestation (optionally delegating ELF64 + Layer-A gates fail-closed to locally installed/SHA-256-pinned `scales_cli` on Linux). |
 | Spec Auditor & Gate-D | [`sdcs_ext/`](https://github.com/adamm285-dev/rattle-scales/tree/main/sdcs_ext) | Gate-D AnTT error distiller (`--agent` / `--json`, tactic and lemma hints), contract-inclusion prover (`diff --prove`), semantic/whole-body mutation engine (`--deep-mutate`), and 4-axis Cold-Audit Packets. |
+
+### Local Benchmarks (Ryzen 7 7800X3D, WSL2 Ubuntu 24.04)
+
+All measurements below were run directly on local hardware (20 warm runs, median latency; zero GPU):
+
+- **Native proved CLI vs. Python CLI subprocess (`306 KB` `scales_cli` ELF64 audit):** `scales-native audit-elf` median **`0.59 ms`** vs. fresh Python CLI subprocess (`audit_elf64_binary`) median **`53.62 ms`** (**91x faster** end-to-end CLI invocation); `scales-native audit-elf` self-audit (`1.6 MB` static-pie) **`1.13 ms`**; `scales_cli audit-elf64` (hex-framed stdio wire) **`3.20 ms`**; `scales-native plan` (`vault_ledger`) **`0.88 ms`**; `scales-native audit-source` (`core/src/lib.rt`) **`1.44 ms`**.
+- **Pure compute throughput (`1,000,001` chained SHA-256 hashes, identical pure source):** Proved Rattle `verdict -O3 --whole-program` (`115 KB` ELF, 0 axioms, default `x86-64-v3`) median **`205.48 ms`** vs. `rustc 1.99.0-nightly -C opt-level=3` (`4.4 MB` ELF, default target) median **`300.17 ms`** (neither side used `-C target-cpu=native` or SHA-NI intrinsics; full logs in [docs/BREAK_LOG.md](https://github.com/adamm285-dev/rattle-scales/blob/main/docs/BREAK_LOG.md)).
 
 ## Supply-Chain and Policy Guards
 
@@ -157,7 +166,7 @@ python -m runner.cli verify-gates
 
 Three honest caveats to keep in mind before relying on a green build:
 
-1. `runner/` and `sdcs_ext/` are Python host orchestration code (unproved); only `scales_core`, `crates/`, and proved user crates go through `rattle` and `antt-core`. Use `scales-native` on Linux if you want a minimal zero-Python execution path.
+1. **Irreducible unproved boundary:** `scales_cli` is proved end-to-end with 0 axioms, and `scales-native` is a static-pie binary that proves 100% of its Rattle code across 6 crates with only **1 declared C axiom** (`native/c/spawn_shim.c::scales_spawn_wait`, required because upstream Rattle refuses `fork`/`execve`/`wait4`). The cross-platform Python host wrapper (`runner/` and `sdcs_ext/`, needed for Windows/WSL2, macOS/Docker, git/ZIP ingestion, and mutation/diff orchestration) remains unproved Python; on Linux it delegates ELF64 and Layer-A security checks fail-closed to a locally installed/SHA-256-pinned `scales_cli` when present (otherwise running pure-Python checks and recording `"proved_elf64_gate": false`).
 2. `scales prove --strict-core` and `scales attest --run-kernel --strict` require a local `antt-core` binary and fresh `.contracts.cache`, `.theorem.cache`, and `.typing.cache` directories under `build/`. Without `--run-kernel`, offline checks never mint `VERIFIED`.
 3. Upstream Rattle is an unmaintained research preview with real rough edges (including an AnTT `U+000D` CRLF lexer crash on Windows checkouts and a `PartPasses` ceiling on oversized functions). `scales env-check` catches CRLF files up front, and [SOUNDNESS.md](https://github.com/adamm285-dev/rattle-scales/blob/main/SOUNDNESS.md) documents every trust boundary in detail.
 

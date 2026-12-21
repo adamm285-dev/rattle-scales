@@ -2,13 +2,13 @@
 
 // scales-native: Standalone x86-64 Linux runner for Scales (zero Python on Linux).
 //
-// Links:
-//   - scales_core (pure #[total], 0-axiom, 0-FFI verified planner & security core)
-//   - scales_sha256 (pure #[total], 0-axiom, 0-FFI FIPS 180-4 SHA-256)
-//   - fs_ops (pure zero-FFI Rattle std::fs + std::os::linux::prlimit64)
-//   - ONE audited C shim function: scales_spawn_wait (native/c/spawn_shim.c)
-
-mod fs_ops;
+// Links 100% proved zero-FFI 0-axiom libraries:
+//   - scales_core (pure #[total] planner, DAG, trust closure, cache-purge invariants)
+//   - scales_sha256 (pure #[total] FIPS 180-4 SHA-256)
+//   - scales_manifest (pure #[total] TOML manifest, lockfile, spec-lint, contract-hash)
+//   - scales_fs (pure zero-FFI Rattle std::fs + std::os::linux::prlimit64)
+// Plus ONE irreducible audited C shim function: scales_spawn_wait (native/c/spawn_shim.c)
+// because upstream Rattle refuses fork/execve/wait4 in Refusals.antt.
 
 use std::env;
 
@@ -30,860 +30,314 @@ const MIN_MEM_LIMIT_MB: u64 = 512;
 // 16 TiB ceiling prevents u64 multiplication overflow (mb * 1024 * 1024) and RLIM_INFINITY wrap
 const MAX_MEM_LIMIT_MB: u64 = 16 * 1024 * 1024;
 
-fn split_lines(data: &[u8]) -> Vec<Vec<u8>> {
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < data.len() {
-        if data[i] == 10 {
-            lines.push(cur);
-            cur = Vec::new();
-        } else if data[i] != 13 {
-            cur.push(data[i]);
-        }
-        i += 1;
-    }
-    if cur.len() > 0 {
-        lines.push(cur);
-    }
-    lines
-}
-
-fn trim_ascii(line: &[u8]) -> Vec<u8> {
-    let n = line.len();
-    let mut lo: usize = 0;
-    while lo < n && scales_core::is_ascii_ws(line[lo]) {
-        lo += 1;
-    }
-    let mut hi: usize = n;
-    while hi > lo && scales_core::is_ascii_ws(line[hi - 1]) {
-        hi -= 1;
-    }
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = lo;
-    while i < hi {
-        out.push(line[i]);
-        i += 1;
-    }
-    out
-}
-
-fn strip_toml_comment(line: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut i: usize = 0;
-    while i < line.len() {
-        let b = line[i];
-        if in_dq {
-            out.push(b);
-            if esc {
-                esc = false;
-            } else if b == 92 {
-                esc = true;
-            } else if b == 34 {
-                in_dq = false;
-            }
-        } else if in_sq {
-            out.push(b);
-            if b == 39 {
-                in_sq = false;
-            }
-        } else {
-            if b == 35 {
-                break;
-            }
-            if b == 34 {
-                in_dq = true;
-            } else if b == 39 {
-                in_sq = true;
-            }
-            out.push(b);
-        }
-        i += 1;
-    }
-    trim_ascii(&out)
-}
-
-fn strip_rt_comments_and_strings(line: &[u8], in_block_comment: &mut bool) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut in_dq = false;
-    let mut esc = false;
-    let mut i: usize = 0;
-    while i < n {
-        let b = line[i];
-        if *in_block_comment {
-            if i + 1 < n && b == 42 && line[i + 1] == 47 {
-                *in_block_comment = false;
-                out.push(32);
-                out.push(32);
-                i += 2;
-            } else {
-                out.push(32);
-                i += 1;
-            }
-        } else if in_dq {
-            if esc {
-                esc = false;
-            } else if b == 92 {
-                esc = true;
-            } else if b == 34 {
-                in_dq = false;
-            }
-            out.push(32);
-            i += 1;
-        } else {
-            if i + 1 < n && b == 47 && line[i + 1] == 42 {
-                *in_block_comment = true;
-                out.push(32);
-                out.push(32);
-                i += 2;
-            } else if i + 1 < n && ((b == 47 && line[i + 1] == 47) || (b == 45 && line[i + 1] == 45)) {
-                break;
-            } else if b == 34 {
-                in_dq = true;
-                out.push(32);
-                i += 1;
-            } else {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-fn parse_toml_section(line: &[u8]) -> u64 {
-    if scales_core::bytes_eq(line, b"[package]") {
-        return 1;
-    }
-    if scales_core::bytes_eq(line, b"[dependencies]")
-        || scales_core::bytes_eq(line, b"[workspace.dependencies]")
-    {
-        return 2;
-    }
-    if scales_core::bytes_eq(line, b"[proofs]")
-        || scales_core::bytes_eq(line, b"[verification]")
-        || scales_core::bytes_eq(line, b"[soundness]")
-    {
-        return 3;
-    }
-    if scales_core::bytes_eq(line, b"[audit]") {
-        return 4;
-    }
-    if scales_core::bytes_eq(line, b"[[crate]]") {
-        return 5;
-    }
-    if scales_core::bytes_eq(line, b"[build]")
-        || scales_core::bytes_eq(line, b"[workspace]")
-        || scales_core::bytes_eq(line, b"[policy]")
-    {
-        return 6;
-    }
-    if scales_core::bytes_eq(line, b"[toolchain]") {
-        return 7;
-    }
-    0
-}
-
-fn find_key_value_start(line: &[u8], key: &[u8]) -> usize {
-    let n = line.len();
-    let klen = key.len();
-    if klen == 0 || n <= klen {
-        return n;
-    }
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut i: usize = 0;
-    while i < n {
-        let b = line[i];
-        if in_dq {
-            if esc {
-                esc = false;
-            } else if b == 92 {
-                esc = true;
-            } else if b == 34 {
-                in_dq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_sq {
-            if b == 39 {
-                in_sq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == 34 {
-            in_dq = true;
-            i += 1;
-            continue;
-        }
-        if b == 39 {
-            in_sq = true;
-            i += 1;
-            continue;
-        }
-        if i + klen < n {
-            let boundary_ok =
-                i == 0 || scales_core::is_ascii_ws(line[i - 1]) || line[i - 1] == 123 || line[i - 1] == 44;
-            if boundary_ok {
-                let mut matched = true;
-                let mut k: usize = 0;
-                while k < klen {
-                    if line[i + k] != key[k] {
-                        matched = false;
-                    }
-                    k += 1;
-                }
-                if matched {
-                    let mut j = i + klen;
-                    while j < n && scales_core::is_ascii_ws(line[j]) {
-                        j += 1;
-                    }
-                    if j < n && line[j] == 61 {
-                        j += 1;
-                        while j < n && scales_core::is_ascii_ws(line[j]) {
-                            j += 1;
-                        }
-                        return j;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    n
-}
-
-fn has_single_quoted_value(line: &[u8], key: &[u8]) -> bool {
-    let j = find_key_value_start(line, key);
-    j < line.len() && line[j] == 39
-}
-
-fn extract_quoted_value(line: &[u8], key: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut j = find_key_value_start(line, key);
-    if j >= n || line[j] != 34 {
-        return out;
-    }
-    let triple = j + 2 < n && line[j + 1] == 34 && line[j + 2] == 34;
-    if triple {
-        j += 3;
-        while j + 2 < n && !(line[j] == 34 && line[j + 1] == 34 && line[j + 2] == 34) {
-            out.push(line[j]);
-            j += 1;
-        }
-        return out;
-    }
-    j += 1;
-    while j < n && line[j] != 34 {
-        out.push(line[j]);
-        j += 1;
-    }
-    out
-}
-
-fn extract_any_string_or_bare_value(line: &[u8], key: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut j = find_key_value_start(line, key);
-    if j >= n {
-        return out;
-    }
-    if line[j] == 34 {
-        return extract_quoted_value(line, key);
-    }
-    if line[j] == 39 {
-        j += 1;
-        while j < n && line[j] != 39 {
-            out.push(line[j]);
-            j += 1;
-        }
-        return out;
-    }
-    while j < n && !scales_core::is_ascii_ws(line[j]) && line[j] != 44 && line[j] != 125 {
-        out.push(line[j]);
-        j += 1;
-    }
-    out
-}
-
-fn collect_quoted_items_until_close(slice: &[u8], items: &mut Vec<Vec<u8>>) -> bool {
-    let n = slice.len();
-    let mut j: usize = 0;
-    while j < n {
-        if slice[j] == 93 {
-            return true;
-        }
-        if slice[j] == 34 || slice[j] == 39 {
-            let quote = slice[j];
-            j += 1;
-            let mut cur: Vec<u8> = Vec::new();
-            while j < n && slice[j] != quote {
-                cur.push(slice[j]);
-                j += 1;
-            }
-            if cur.len() > 0 {
-                items.push(cur);
-            }
-            if j < n && slice[j] == quote {
-                j += 1;
-            }
-        } else {
-            j += 1;
-        }
-    }
-    false
-}
-
-fn extract_string_array_state(line: &[u8], key: &[u8]) -> (Vec<Vec<u8>>, bool) {
-    let mut items: Vec<Vec<u8>> = Vec::new();
-    let n = line.len();
-    let j = find_key_value_start(line, key);
-    if j >= n {
-        return (items, false);
-    }
-    if line[j] == 34 || line[j] == 39 {
-        let single = extract_any_string_or_bare_value(line, key);
-        if single.len() > 0 {
-            items.push(single);
-        }
-        return (items, false);
-    }
-    if line[j] != 91 {
-        return (items, false);
-    }
-    let rest = line.split_at(j + 1).1;
-    let closed = collect_quoted_items_until_close(rest, &mut items);
-    (items, !closed)
-}
-
-fn extract_bool_value(line: &[u8], key: &[u8]) -> u64 {
-    let n = line.len();
-    let j = find_key_value_start(line, key);
-    if j >= n {
-        return 0;
-    }
-    let mut tok: Vec<u8> = Vec::new();
-    let mut k = j;
-    while k < n && scales_core::is_ident_char(line[k]) {
-        tok.push(line[k]);
-        k += 1;
-    }
-    if scales_core::bytes_eq(&tok, b"false") {
-        return 1;
-    }
-    if scales_core::bytes_eq(&tok, b"true") {
-        return 2;
-    }
-    0
-}
-
-fn extract_dep_key(line: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut i: usize = 0;
-    while i < n && (scales_core::is_ident_char(line[i]) || line[i] == 45) {
-        out.push(line[i]);
-        i += 1;
-    }
-    while i < n && scales_core::is_ascii_ws(line[i]) {
-        i += 1;
-    }
-    if out.len() > 0 && i < n && line[i] == 61 {
-        return out;
-    }
-    Vec::new()
-}
-
-fn parse_u64_ascii(tok: &[u8]) -> Option<u64> {
-    if tok.len() == 0 || tok.len() > 18 {
-        return None;
-    }
-    let mut val: u64 = 0;
-    let mut i: usize = 0;
-    while i < tok.len() {
-        let b = tok[i];
-        if b < 48 || b > 57 {
-            return None;
-        }
-        val = val * 10 + ((b - 48) as u64);
-        i += 1;
-    }
-    Some(val)
-}
-
+#[total]
 fn parse_mem_limit_mb(tok: &[u8]) -> Result<u64, Vec<u8>> {
-    let mb = match parse_u64_ascii(tok) {
+    let mb = match scales_manifest::parse_u64_ascii(tok) {
         Some(v) => v,
-        None => return Err(fs_ops::make_err(b"ERR InvalidArg: invalid --mem-limit-mb integer\n")),
+        None => return Err(scales_manifest::make_err(b"ERR InvalidArg: invalid --mem-limit-mb integer\n")),
     };
     if mb == 0 {
         return Ok(0);
     }
     if mb < MIN_MEM_LIMIT_MB || mb > MAX_MEM_LIMIT_MB {
-        return Err(fs_ops::make_err(b"ERR UnsafeMemLimit: --mem-limit-mb must be 0 or in [512, 16777216]\n"));
+        return Err(scales_manifest::make_err(b"ERR UnsafeMemLimit: --mem-limit-mb must be 0 or in [512, 16777216]\n"));
     }
     Ok(mb * 1024 * 1024)
 }
 
-fn is_hex_sha64(s: &[u8]) -> bool {
-    if s.len() != 64 {
-        return false;
-    }
+#[total]
+fn build_argv_blob(exe: &[u8], extra_args: &[Vec<u8>]) -> Result<Vec<u8>, Vec<u8>> {
+    let mut blob: Vec<u8> = Vec::new();
+    scales_core::push_bytes(&mut blob, exe);
+    blob.push(0);
     let mut i: usize = 0;
-    while i < 64 {
-        let b = s[i];
-        let is_digit = b >= 48 && b <= 57;
-        let is_lowhex = b >= 97 && b <= 102;
-        if !is_digit && !is_lowhex {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn push_normalized_tokens(dst: &mut Vec<u8>, line: &[u8], in_block_comment: &mut bool) {
-    let stripped = strip_rt_comments_and_strings(line, in_block_comment);
-    let mut i: usize = 0;
-    let mut need_sp = false;
-    while i < stripped.len() {
-        let b = stripped[i];
-        if scales_core::is_ascii_ws(b) {
-            if dst.len() > 0 {
-                need_sp = true;
+    while i < extra_args.len() {
+        let arg = &extra_args[i];
+        let mut k: usize = 0;
+        while k < arg.len() {
+            if arg[k] == 0 {
+                return Err(scales_manifest::make_err(b"ERR InvalidArg: NUL byte in argv\n"));
             }
-        } else {
-            if need_sp {
-                dst.push(32);
-                need_sp = false;
-            }
-            dst.push(b);
+            blob.push(arg[k]);
+            k += 1;
         }
+        blob.push(0);
         i += 1;
     }
+    Ok(blob)
 }
 
-fn fnv1a_hex16(data: &[u8]) -> Vec<u8> {
-    let mut h: u64 = 14695981039346656037;
-    let mut i: usize = 0;
-    while i < data.len() {
-        h = h ^ (data[i] as u64);
-        h = h.wrapping_mul(1099511628211);
-        i += 1;
-    }
-    let hex = b"0123456789abcdef";
-    let mut out: Vec<u8> = Vec::new();
-    let mut shift: u32 = 60;
-    loop {
-        let nib = ((h >> shift) & 15) as usize;
-        out.push(hex[nib]);
-        if shift == 0 {
-            break;
+#[total]
+fn find_dir_index(crate_dirs: &[Vec<u8>], target_dir: &[u8]) -> Option<usize>
+    ensures { (idx : ℕ) → result ≡ Some idx → idx < length crate_dirs.now }
+{
+    let mut k: usize = 0;
+    while k < crate_dirs.len() {
+        if scales_core::bytes_eq(&crate_dirs[k], target_dir) {
+            return Some(k);
         }
-        shift -= 4;
-    }
-    out
-}
-
-fn find_crate_index(crates: &[scales_core::CrateInfo], name: &[u8]) -> Option<usize> {
-    let mut i: usize = 0;
-    while i < crates.len() {
-        if scales_core::bytes_eq(&crates[i].name, name) {
-            return Some(i);
-        }
-        i += 1;
+        k += 1;
     }
     None
 }
 
-fn crate_dir_prefix(root: &[u8]) -> Vec<u8> {
-    let n = root.len();
-    let mut i: usize = 0;
-    while i + 5 <= n {
-        if root[i] == 47
-            && root[i + 1] == 115
-            && root[i + 2] == 114
-            && root[i + 3] == 99
-            && root[i + 4] == 47
-        {
-            let mut out: Vec<u8> = Vec::new();
-            let mut k: usize = 0;
-            while k <= i {
-                out.push(root[k]);
-                k += 1;
-            }
-            return out;
+#[total]
+fn find_alias_target_idx(
+    dkey: &[u8],
+    aliases: &[(Vec<u8>, Vec<u8>)],
+    crate_dirs: &[Vec<u8>],
+) -> Option<usize> {
+    let mut ai: usize = 0;
+    while ai < aliases.len() {
+        if scales_core::bytes_eq(&aliases[ai].0, dkey) {
+            return find_dir_index(crate_dirs, &aliases[ai].1);
         }
-        i += 1;
+        ai += 1;
     }
-    Vec::new()
+    None
 }
 
-fn find_spec_owner(crates: &[scales_core::CrateInfo], relpath: &[u8]) -> usize {
-    let mut best: usize = 0;
-    let mut best_len: usize = 0;
-    let mut c: usize = 0;
-    while c < crates.len() {
-        let pfx = crate_dir_prefix(&crates[c].root_path);
-        if pfx.len() > best_len && fs_ops::starts_with(relpath, &pfx) {
-            best = c;
-            best_len = pfx.len();
+#[total]
+fn resolve_crate_deps_strict(
+    dlist: &[Vec<u8>],
+    aliases: &[(Vec<u8>, Vec<u8>)],
+    crate_dirs: &[Vec<u8>],
+    crates: &[scales_core::CrateInfo],
+) -> Result<Vec<usize>, Vec<u8>> {
+    let mut resolved_deps: Vec<usize> = Vec::new();
+    let mut dj: usize = 0;
+    while dj < dlist.len() {
+        let dkey = &dlist[dj];
+        let mut resolved_idx = find_alias_target_idx(dkey, aliases, crate_dirs);
+        if resolved_idx.is_none() {
+            resolved_idx = scales_manifest::find_crate_index(crates, dkey);
         }
-        c += 1;
-    }
-    best
-}
-
-fn is_spec_file(rel: &[u8]) -> bool {
-    fs_ops::ends_with(rel, b".rt")
-        || fs_ops::ends_with(rel, b".rs")
-        || fs_ops::ends_with(rel, b".antt")
-}
-
-fn lint_spec_file_lines(lines: &[Vec<u8>]) -> Result<(), Vec<u8>> {
-    let mut in_block_comment = false;
-    let mut in_brace = false;
-    let mut saw_top = false;
-    let mut saw_other = false;
-    let mut i: usize = 0;
-    while i < lines.len() {
-        let clean = strip_rt_comments_and_strings(&lines[i], &mut in_block_comment);
-        if scales_core::line_has_vacuous_spec(&clean) {
-            return Err(fs_ops::make_err(b"ERR VacuousSpec: detected vacuous Top contract\n"));
-        }
-        if scales_core::line_has_pattern_shadowing(&clean) {
-            return Err(fs_ops::make_err(b"ERR PatternShadowing: unqualified uppercase binding\n"));
-        }
-        let mut j: usize = 0;
-        while j < clean.len() {
-            let b = clean[j];
-            if b == 123 {
-                in_brace = true;
-                saw_top = false;
-                saw_other = false;
-                j += 1;
-            } else if b == 125 && in_brace {
-                if saw_top && !saw_other {
-                    return Err(fs_ops::make_err(b"ERR VacuousSpec: multi-line vacuous { Top } block\n"));
-                }
-                in_brace = false;
-                j += 1;
-            } else if in_brace {
-                if scales_core::is_top_at(&clean, j) {
-                    saw_top = true;
-                    j += 3;
-                } else if !scales_core::is_ascii_ws(b) && b != 40 && b != 41 {
-                    saw_other = true;
-                    j += 1;
-                } else {
-                    j += 1;
-                }
-            } else {
-                j += 1;
+        match resolved_idx {
+            Some(target_idx) => resolved_deps.push(target_idx),
+            None => {
+                return Err(scales_manifest::make_err(
+                    b"ERR UnresolvedDependency: declared dependency not found in workspace\n",
+                ))
             }
         }
-        i += 1;
+        dj += 1;
+    }
+    Ok(resolved_deps)
+}
+
+#[total]
+fn resolve_all_workspace_deps(
+    crates: &mut Vec<scales_core::CrateInfo>,
+    dep_names: &[Vec<Vec<u8>>],
+    dep_alias_dirs: &[Vec<(Vec<u8>, Vec<u8>)>],
+    crate_dirs: &[Vec<u8>],
+) -> Result<(), Vec<u8>>
+    requires {
+        (length dep_names.now ≡ length crates.old)
+            × (length dep_alias_dirs.now ≡ length crates.old)
+            × (length crate_dirs.now ≡ length crates.old)
+    }
+    ensures { length crates.new ≡ length crates.old }
+{
+    let mut cj: usize = 0;
+    while cj < crates.len() {
+        let deps = resolve_crate_deps_strict(&dep_names[cj], &dep_alias_dirs[cj], crate_dirs, crates)?;
+        crates[cj].deps = deps;
+        cj += 1;
     }
     Ok(())
 }
 
-#[derive(Drop)]
-struct ParsedManifest {
-    crates: Vec<scales_core::CrateInfo>,
-    dep_names: Vec<Vec<Vec<u8>>>,
-    dep_paths: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
-    allowed_axioms: Vec<Vec<u8>>,
-    allow_unproved: Vec<Vec<u8>>,
-}
-
-fn parse_manifest_lines(manifest_lines: &[Vec<u8>]) -> Result<ParsedManifest, Vec<u8>> {
-    let mut crates: Vec<scales_core::CrateInfo> = Vec::new();
-    let mut dep_names: Vec<Vec<Vec<u8>>> = Vec::new();
-    let mut dep_paths: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
-    let mut allowed_axioms: Vec<Vec<u8>> = Vec::new();
-    let mut allow_unproved: Vec<Vec<u8>> = Vec::new();
-    let mut section: u64 = 0;
-    let mut open_array_kind: u64 = 0;
-
-    let mut mi: usize = 0;
-    while mi < manifest_lines.len() {
-        let line = strip_toml_comment(&manifest_lines[mi]);
-        if line.len() == 0 {
-            mi += 1;
-            continue;
-        }
-        if open_array_kind != 0 {
-            let mut cont_items: Vec<Vec<u8>> = Vec::new();
-            let closed = collect_quoted_items_until_close(&line, &mut cont_items);
-            if open_array_kind == 1 && crates.len() > 0 {
-                let last = crates.len() - 1;
-                let mut k: usize = 0;
-                while k < cont_items.len() {
-                    crates[last].axioms.push(cont_items[k].clone());
-                    k += 1;
-                }
-            } else if open_array_kind == 2 {
-                let mut k: usize = 0;
-                while k < cont_items.len() {
-                    allowed_axioms.push(cont_items[k].clone());
-                    k += 1;
-                }
-            } else if open_array_kind == 3 {
-                let mut k: usize = 0;
-                while k < cont_items.len() {
-                    allow_unproved.push(cont_items[k].clone());
-                    k += 1;
-                }
-            } else if open_array_kind == 4 && crates.len() > 0 && cont_items.len() > 0 {
-                let last = crates.len() - 1;
-                crates[last].proved = false;
-            }
-            if closed {
-                open_array_kind = 0;
-            }
-            mi += 1;
-            continue;
-        }
-
-        if line[0] == 91 {
-            let next_sec = parse_toml_section(&line);
-            if next_sec == 0 {
-                return Err(fs_ops::make_err(b"ERR MalformedInput: unrecognized section header in Scales.toml\n"));
-            }
-            section = next_sec;
-            mi += 1;
-            continue;
-        }
-
-        if section == 1 || section == 5 {
-            if has_single_quoted_value(&line, b"name")
-                || has_single_quoted_value(&line, b"kind")
-                || has_single_quoted_value(&line, b"root")
-            {
-                return Err(fs_ops::make_err(b"ERR MalformedInput: single-quoted TOML strings not permitted\n"));
-            }
-            let name = extract_quoted_value(&line, b"name");
-            if name.len() > 0 {
-                if crates.len() >= MAX_LOCAL_CRATES {
-                    return Err(fs_ops::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
-                }
-                crates.push(scales_core::CrateInfo {
-                    id: crates.len(),
-                    name,
-                    version: Vec::new(),
-                    is_bin: false,
-                    root_path: Vec::new(),
-                    proved: true,
-                    foreign: false,
-                    source_hash: Vec::new(),
-                    contract_hash: Vec::new(),
-                    locked_contract_hash: Vec::new(),
-                    deps: Vec::new(),
-                    axioms: Vec::new(),
-                });
-                dep_names.push(Vec::new());
-                dep_paths.push(Vec::new());
-            }
-            if crates.len() > 0 {
-                let last = crates.len() - 1;
-                let kind = extract_quoted_value(&line, b"kind");
-                if scales_core::bytes_eq(&kind, b"bin") {
-                    crates[last].is_bin = true;
-                }
-                let root = extract_quoted_value(&line, b"root");
-                if root.len() > 0 {
-                    crates[last].root_path = root;
-                }
-            }
-        } else if section == 2 {
-            if crates.len() == 0 {
-                return Err(fs_ops::make_err(b"ERR MalformedInput: [dependencies] section before [package]\n"));
-            }
-            let last = crates.len() - 1;
-            if has_single_quoted_value(&line, b"path") {
-                return Err(fs_ops::make_err(b"ERR MalformedInput: single-quoted dependency path not permitted\n"));
-            }
-            if find_key_value_start(&line, b"branch") < line.len()
-                || find_key_value_start(&line, b"tag") < line.len()
-            {
-                return Err(fs_ops::make_err(b"ERR FloatingRev: branch/tag dependencies forbidden; pin 40-char hex rev\n"));
-            }
-            if find_key_value_start(&line, b"rev") < line.len() {
-                let rev = extract_any_string_or_bare_value(&line, b"rev");
-                if !scales_core::is_hex_sha40(&rev) {
-                    return Err(fs_ops::make_err(b"ERR FloatingRev: dependency rev must be 40-char lowercase hex SHA\n"));
-                }
-            }
-            let dkey = extract_dep_key(&line);
-            if dkey.len() > 0 {
-                dep_names[last].push(dkey.clone());
-                let dpath = extract_quoted_value(&line, b"path");
-                if dpath.len() > 0 {
-                    dep_paths[last].push((dkey, dpath));
-                }
-            }
-        } else if section == 3 {
-            let (allowed_arr, allowed_open) = extract_string_array_state(&line, b"allowed_axioms");
-            let mut k3: usize = 0;
-            while k3 < allowed_arr.len() {
-                allowed_axioms.push(allowed_arr[k3].clone());
-                k3 += 1;
-            }
-            if allowed_open {
-                open_array_kind = 2;
-            }
-            let (allow_unp, allow_unp_open) = extract_string_array_state(&line, b"allow_unproved");
-            let mut k4: usize = 0;
-            while k4 < allow_unp.len() {
-                allow_unproved.push(allow_unp[k4].clone());
-                k4 += 1;
-            }
-            if allow_unp_open {
-                open_array_kind = 3;
-            }
-            if crates.len() == 0 {
-                if extract_bool_value(&line, b"proved") != 0
-                    || extract_bool_value(&line, b"foreign") != 0
-                    || find_key_value_start(&line, b"axiom") < line.len()
-                    || find_key_value_start(&line, b"axioms") < line.len()
-                    || find_key_value_start(&line, b"unproved") < line.len()
-                {
-                    return Err(fs_ops::make_err(b"ERR MalformedInput: crate verification field before [package]\n"));
-                }
-            } else {
-                let last = crates.len() - 1;
-                let proved_b = extract_bool_value(&line, b"proved");
-                if proved_b == 1 {
-                    crates[last].proved = false;
-                }
-                let foreign_b = extract_bool_value(&line, b"foreign");
-                if foreign_b == 2 {
-                    crates[last].foreign = true;
-                }
-                let (ax_single, ax_single_open) = extract_string_array_state(&line, b"axiom");
-                let mut k: usize = 0;
-                while k < ax_single.len() {
-                    crates[last].axioms.push(ax_single[k].clone());
-                    k += 1;
-                }
-                if ax_single_open {
-                    open_array_kind = 1;
-                }
-                let (ax_arr, ax_open) = extract_string_array_state(&line, b"axioms");
-                let mut k2: usize = 0;
-                while k2 < ax_arr.len() {
-                    crates[last].axioms.push(ax_arr[k2].clone());
-                    k2 += 1;
-                }
-                if ax_open {
-                    open_array_kind = 1;
-                }
-                let (unp_arr, unp_open) = extract_string_array_state(&line, b"unproved");
-                if unp_arr.len() > 0 {
-                    crates[last].proved = false;
-                }
-                if unp_open {
-                    open_array_kind = 4;
-                }
-            }
-        }
-        mi += 1;
-    }
-
-    Ok(ParsedManifest {
-        crates,
-        dep_names,
-        dep_paths,
-        allowed_axioms,
-        allow_unproved,
-    })
-}
-
-fn clone_byte_vecs(src: &[Vec<u8>]) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    let mut i: usize = 0;
-    while i < src.len() {
-        out.push(src[i].clone());
-        i += 1;
-    }
-    out
-}
-
-fn clone_crate_info(c: &scales_core::CrateInfo, new_id: usize) -> scales_core::CrateInfo {
-    let mut deps_copy: Vec<usize> = Vec::new();
-    let mut i: usize = 0;
-    while i < c.deps.len() {
-        deps_copy.push(c.deps[i]);
-        i += 1;
-    }
-    scales_core::CrateInfo {
-        id: new_id,
-        name: c.name.clone(),
-        version: c.version.clone(),
-        is_bin: c.is_bin,
-        root_path: c.root_path.clone(),
-        proved: c.proved,
-        foreign: c.foreign,
-        source_hash: c.source_hash.clone(),
-        contract_hash: c.contract_hash.clone(),
-        locked_contract_hash: c.locked_contract_hash.clone(),
-        deps: deps_copy,
-        axioms: clone_byte_vecs(&c.axioms),
-    }
-}
-
-fn bytes_in_vec_list(list: &[Vec<u8>], target: &[u8]) -> bool {
-    let mut i: usize = 0;
-    while i < list.len() {
-        if scales_core::bytes_eq(&list[i], target) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn parse_lockfile_toolchain_sha256(lock_path: &[u8]) -> Result<Option<Vec<u8>>, Vec<u8>> {
-    if !fs_ops::path_exists_lstat(lock_path)? {
+#[unconfined]
+fn parse_lockfile_pin_sha256(lock_path: &[u8], is_antt_core: bool) -> Result<Option<Vec<u8>>, Vec<u8>> {
+    if !scales_fs::path_exists_lstat(lock_path)? {
         return Ok(None);
     }
-    let lock_bytes = fs_ops::safe_read_regular_file(lock_path, MAX_MANIFEST_BYTES)?;
-    let lines = split_lines(&lock_bytes);
-    let mut sec: u64 = 0;
-    let mut seen_header = false;
-    let mut i: usize = 0;
-    while i < lines.len() {
-        let line = strip_toml_comment(&lines[i]);
-        if line.len() == 0 {
-            i += 1;
-            continue;
-        }
-        if line[0] == 91 {
-            seen_header = true;
-            sec = parse_toml_section(&line);
-            i += 1;
-            continue;
-        }
-        if (!seen_header && sec == 0) || sec == 7 {
-            if find_key_value_start(&line, b"rattle_toolchain_sha256") < line.len() {
-                let pin = extract_quoted_value(&line, b"rattle_toolchain_sha256");
-                if !is_hex_sha64(&pin) {
-                    return Err(fs_ops::make_err(b"ERR MalformedLockfile: rattle_toolchain_sha256 must be quoted 64-char lowercase hex\n"));
-                }
-                return Ok(Some(pin));
-            }
-        }
-        i += 1;
+    let lock_bytes = scales_fs::safe_read_regular_file(lock_path, MAX_MANIFEST_BYTES)?;
+    let lines = scales_manifest::split_lines(&lock_bytes);
+    if is_antt_core {
+        scales_manifest::parse_lockfile_pin_sha256_lines(&lines, b"antt_core_sha256")
+    } else {
+        scales_manifest::parse_lockfile_pin_sha256_lines(&lines, b"rattle_toolchain_sha256")
     }
-    Ok(None)
+}
+
+#[unconfined]
+fn walk_and_lint_dir_tokens_excluding(
+    dir: &[u8],
+    exclude_abs_dirs: &[Vec<u8>],
+    dst_tokens: &mut Vec<u8>,
+) -> Result<(), Vec<u8>> {
+    let files = scales_fs::walk_workspace_files_excluding(dir, exclude_abs_dirs)?;
+    let mut fi: usize = 0;
+    while fi < files.len() {
+        if scales_core::is_forbidden_build_hook(&files[fi]) {
+            return Err(scales_manifest::make_err(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
+        }
+        if scales_manifest::is_spec_file(&files[fi]) {
+            let is_antt = scales_manifest::ends_with(&files[fi], b".antt");
+            let full_spec = scales_manifest::join_posix_path(dir, &files[fi]);
+            let spec_bytes = scales_fs::safe_read_regular_file(&full_spec, MAX_SPEC_BYTES)?;
+            let spec_lines = scales_manifest::split_lines(&spec_bytes);
+            scales_manifest::lint_spec_file_lines_mode(&spec_lines, is_antt)?;
+            scales_manifest::append_spec_tokens_from_lines(dst_tokens, &spec_lines, is_antt);
+        }
+        fi += 1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn hash_inline_multi_crate_workspace(
+    ws_root: &[u8],
+    crates: &mut Vec<scales_core::CrateInfo>,
+) -> Result<(), Vec<u8>>
+    requires { 0 < length crates.old }
+    ensures { length crates.new ≡ length crates.old }
+{
+    let files = scales_fs::walk_workspace_files(ws_root)?;
+    let mut per_crate_tokens: Vec<Vec<u8>> = Vec::new();
+    let mut c0: usize = 0;
+    while c0 < crates.len() {
+        per_crate_tokens.push(Vec::new());
+        c0 += 1;
+    }
+    let mut fi: usize = 0;
+    while fi < files.len() {
+        if scales_core::is_forbidden_build_hook(&files[fi]) {
+            return Err(scales_manifest::make_err(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
+        }
+        if scales_manifest::is_spec_file(&files[fi]) {
+            let is_antt = scales_manifest::ends_with(&files[fi], b".antt");
+            let owner = scales_manifest::find_spec_owner(crates, &files[fi]);
+            let full_spec = scales_manifest::join_posix_path(ws_root, &files[fi]);
+            let spec_bytes = scales_fs::safe_read_regular_file(&full_spec, MAX_SPEC_BYTES)?;
+            let spec_lines = scales_manifest::split_lines(&spec_bytes);
+            scales_manifest::lint_spec_file_lines_mode(&spec_lines, is_antt)?;
+            scales_manifest::append_spec_tokens_from_lines(&mut per_crate_tokens[owner], &spec_lines, is_antt);
+        }
+        fi += 1;
+    }
+    let mut c1: usize = 0;
+    while c1 < crates.len() {
+        if per_crate_tokens[c1].len() > 0 {
+            crates[c1].contract_hash = scales_manifest::fnv1a_hex16(&per_crate_tokens[c1]);
+        }
+        c1 += 1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn hash_per_crate_workspace(
+    crates: &mut Vec<scales_core::CrateInfo>,
+    crate_dirs: &[Vec<u8>],
+) -> Result<(), Vec<u8>>
+    requires { length crate_dirs.now ≡ length crates.old }
+    ensures { length crates.new ≡ length crates.old }
+{
+    let mut ci: usize = 0;
+    while ci < crates.len() {
+        let mut excludes: Vec<Vec<u8>> = Vec::new();
+        let mut other: usize = 0;
+        while other < crate_dirs.len() {
+            if other != ci && !scales_core::bytes_eq(&crate_dirs[other], &crate_dirs[ci]) {
+                excludes.push(crate_dirs[other].clone());
+            }
+            other += 1;
+        }
+        let mut norm_tokens: Vec<u8> = Vec::new();
+        walk_and_lint_dir_tokens_excluding(&crate_dirs[ci], &excludes, &mut norm_tokens)?;
+        if norm_tokens.len() > 0 {
+            crates[ci].contract_hash = scales_manifest::fnv1a_hex16(&norm_tokens);
+        }
+        ci += 1;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn queue_root_dep_paths(
+    ws_root: &[u8],
+    root_copy: &[u8],
+    dep_paths: &[(Vec<u8>, Vec<u8>)],
+    visited_dirs: &mut Vec<Vec<u8>>,
+    queue: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>> {
+    let mut alias_map: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut dp: usize = 0;
+    while dp < dep_paths.len() {
+        let rel_dep = &dep_paths[dp].1;
+        let (dep_dir, dep_rel_ws) = scales_fs::verify_rel_dir_no_symlink(ws_root, rel_dep)?;
+        if scales_core::bytes_eq(&dep_rel_ws, b"..")
+            || scales_manifest::starts_with(&dep_rel_ws, b"../")
+            || scales_manifest::path_starts_with_skip_dir(&dep_rel_ws)
+        {
+            return Err(scales_manifest::make_err(
+                b"ERR InvalidCrateRoot: dependency escapes workspace root or enters skipped directory\n",
+            ));
+        }
+        let norm_dep_dir = if dep_rel_ws.len() > 0 {
+            scales_manifest::join_posix_path(ws_root, &dep_rel_ws)
+        } else {
+            let mut rc: Vec<u8> = Vec::new();
+            scales_core::push_bytes(&mut rc, root_copy);
+            rc
+        };
+        alias_map.push((dep_paths[dp].0.clone(), norm_dep_dir.clone()));
+        if !scales_manifest::bytes_in_vec_list(visited_dirs, &norm_dep_dir) {
+            visited_dirs.push(norm_dep_dir);
+            queue.push((dep_dir, dep_rel_ws));
+        }
+        dp += 1;
+    }
+    Ok(alias_map)
+}
+
+#[unconfined]
+fn queue_sub_dep_paths(
+    ws_root: &[u8],
+    root_copy: &[u8],
+    dep_dir: &[u8],
+    dep_rel_ws: &[u8],
+    sub_dep_paths: &[(Vec<u8>, Vec<u8>)],
+    visited_dirs: &mut Vec<Vec<u8>>,
+    queue: &mut Vec<(Vec<u8>, Vec<u8>)>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Vec<u8>> {
+    let mut sub_aliases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut sub: usize = 0;
+    while sub < sub_dep_paths.len() {
+        let rel_sub = &sub_dep_paths[sub].1;
+        let (next_dir, next_rel_from_dep) = scales_fs::verify_rel_dir_no_symlink(dep_dir, rel_sub)?;
+        let combined_rel = if dep_rel_ws.len() > 0 {
+            scales_manifest::join_posix_path(dep_rel_ws, &next_rel_from_dep)
+        } else {
+            next_rel_from_dep
+        };
+        let (_, next_rel_ws) = scales_fs::verify_rel_dir_no_symlink(ws_root, &combined_rel)?;
+        if scales_core::bytes_eq(&next_rel_ws, b"..")
+            || scales_manifest::starts_with(&next_rel_ws, b"../")
+            || scales_manifest::path_starts_with_skip_dir(&next_rel_ws)
+        {
+            return Err(scales_manifest::make_err(
+                b"ERR InvalidCrateRoot: dependency escapes workspace root or enters skipped directory\n",
+            ));
+        }
+        let norm_next_dir = if next_rel_ws.len() > 0 {
+            scales_manifest::join_posix_path(ws_root, &next_rel_ws)
+        } else {
+            let mut rc: Vec<u8> = Vec::new();
+            scales_core::push_bytes(&mut rc, root_copy);
+            rc
+        };
+        sub_aliases.push((sub_dep_paths[sub].0.clone(), norm_next_dir.clone()));
+        if !scales_manifest::bytes_in_vec_list(visited_dirs, &norm_next_dir) {
+            visited_dirs.push(norm_next_dir);
+            queue.push((next_dir, next_rel_ws));
+        }
+        sub += 1;
+    }
+    Ok(sub_aliases)
 }
 
 #[derive(Drop)]
@@ -894,13 +348,16 @@ struct LoadedWorkspace {
     order: Vec<usize>,
 }
 
-fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>> {
-    let manifest_path = fs_ops::join_posix_path(ws_root, b"Scales.toml");
-    let manifest_bytes = fs_ops::safe_read_regular_file(&manifest_path, MAX_MANIFEST_BYTES)?;
-    let manifest_lines = split_lines(&manifest_bytes);
-    let root_parsed = parse_manifest_lines(&manifest_lines)?;
+#[unconfined]
+fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
+    ensures ok { (ws : _) → result ≡ Ok ws → specs.order_in_bounds ws.crates ws.order }
+{
+    let manifest_path = scales_manifest::join_posix_path(ws_root, b"Scales.toml");
+    let manifest_bytes = scales_fs::safe_read_regular_file(&manifest_path, MAX_MANIFEST_BYTES)?;
+    let manifest_lines = scales_manifest::split_lines(&manifest_bytes);
+    let root_parsed = scales_manifest::parse_manifest_lines(&manifest_lines, MAX_LOCAL_CRATES, true)?;
     if root_parsed.crates.len() == 0 {
-        return Err(fs_ops::make_err(b"ERR EmptyWorkspace: no crate found in Scales.toml\n"));
+        return Err(scales_manifest::make_err(b"ERR EmptyWorkspace: no crate found in Scales.toml\n"));
     }
 
     let is_inline_multi_crate = root_parsed.crates.len() > 1;
@@ -910,10 +367,8 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
 
     let mut crates: Vec<scales_core::CrateInfo> = Vec::new();
     let mut dep_names: Vec<Vec<Vec<u8>>> = Vec::new();
-    // Per-crate alias -> resolved target dir (so aliased path deps map to actual target [package].name)
     let mut dep_alias_dirs: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
     let mut crate_dirs: Vec<Vec<u8>> = Vec::new();
-    let mut crate_under_ws: Vec<bool> = Vec::new();
     let mut visited_dirs: Vec<Vec<u8>> = Vec::new();
     let mut queue: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
@@ -923,28 +378,30 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
 
     let mut i0: usize = 0;
     while i0 < root_parsed.crates.len() {
-        let c = clone_crate_info(&root_parsed.crates[i0], crates.len());
+        let c = scales_manifest::clone_crate_info(&root_parsed.crates[i0], crates.len());
+        let mut eff_root: Vec<u8> = Vec::new();
+        if c.root_path.len() > 0 {
+            scales_core::push_bytes(&mut eff_root, &c.root_path);
+        } else if c.is_bin {
+            scales_core::push_bytes(&mut eff_root, b"src/main.rt");
+        } else {
+            scales_core::push_bytes(&mut eff_root, b"src/lib.rt");
+        }
+        if !scales_core::is_safe_rel_path(&eff_root) || scales_manifest::path_starts_with_skip_dir(&eff_root) {
+            return Err(scales_manifest::make_err(b"ERR InvalidCrateRoot: unsafe root crate source path\n"));
+        }
+        let real_root_file = scales_manifest::join_posix_path(ws_root, &eff_root);
+        let _ = scales_fs::safe_read_regular_file(&real_root_file, MAX_SPEC_BYTES)?;
+        let alias_map = queue_root_dep_paths(
+            ws_root,
+            &root_copy,
+            &root_parsed.dep_paths[i0],
+            &mut visited_dirs,
+            &mut queue,
+        )?;
         crates.push(c);
         dep_names.push(root_parsed.dep_names[i0].clone());
         crate_dirs.push(root_copy.clone());
-        crate_under_ws.push(true);
-        let mut alias_map: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let mut dp: usize = 0;
-        while dp < root_parsed.dep_paths[i0].len() {
-            let rel_dep = &root_parsed.dep_paths[i0][dp].1;
-            let (dep_dir, dep_rel_ws) = fs_ops::verify_rel_dir_no_symlink(ws_root, rel_dep)?;
-            let norm_dep_dir = if dep_rel_ws.len() > 0 {
-                fs_ops::join_posix_path(ws_root, &dep_rel_ws)
-            } else {
-                root_copy.clone()
-            };
-            alias_map.push((root_parsed.dep_paths[i0][dp].0.clone(), norm_dep_dir.clone()));
-            if !bytes_in_vec_list(&visited_dirs, &norm_dep_dir) {
-                visited_dirs.push(norm_dep_dir.clone());
-                queue.push((dep_dir, dep_rel_ws));
-            }
-            dp += 1;
-        }
         dep_alias_dirs.push(alias_map);
         i0 += 1;
     }
@@ -955,27 +412,23 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
         let dep_rel_ws = queue[q_idx].1.clone();
         q_idx += 1;
         if crates.len() >= MAX_LOCAL_CRATES {
-            return Err(fs_ops::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
+            return Err(scales_manifest::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
         }
-        let dep_manifest_path = fs_ops::join_posix_path(&dep_dir, b"Scales.toml");
-        let dep_bytes = fs_ops::safe_read_regular_file(&dep_manifest_path, MAX_MANIFEST_BYTES)?;
-        let dep_lines = split_lines(&dep_bytes);
-        let parsed = parse_manifest_lines(&dep_lines)?;
-        // NEVER merge parsed.allowed_axioms or parsed.allow_unproved from transitive dependencies!
+        let dep_manifest_path = scales_manifest::join_posix_path(&dep_dir, b"Scales.toml");
+        let dep_bytes = scales_fs::safe_read_regular_file(&dep_manifest_path, MAX_MANIFEST_BYTES)?;
+        let dep_lines = scales_manifest::split_lines(&dep_bytes);
+        let parsed = scales_manifest::parse_manifest_lines(&dep_lines, MAX_LOCAL_CRATES, true)?;
         let norm_this_dir = if dep_rel_ws.len() > 0 {
-            fs_ops::join_posix_path(ws_root, &dep_rel_ws)
+            scales_manifest::join_posix_path(ws_root, &dep_rel_ws)
         } else {
             root_copy.clone()
         };
-        let is_under_ws = !scales_core::bytes_eq(&dep_rel_ws, b"..")
-            && !fs_ops::starts_with(&dep_rel_ws, b"../");
         let mut di: usize = 0;
         while di < parsed.crates.len() {
             if crates.len() >= MAX_LOCAL_CRATES {
-                return Err(fs_ops::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
+                return Err(scales_manifest::make_err(b"ERR WorkspaceTooLarge: exceeded local crate limit\n"));
             }
-            // Always push crates from distinct dep_dirs so scales_core::check_unique_names catches collisions!
-            let mut c = clone_crate_info(&parsed.crates[di], crates.len());
+            let mut c = scales_manifest::clone_crate_info(&parsed.crates[di], crates.len());
             let mut eff_root: Vec<u8> = Vec::new();
             if c.root_path.len() > 0 {
                 scales_core::push_bytes(&mut eff_root, &c.root_path);
@@ -984,242 +437,69 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
             } else {
                 scales_core::push_bytes(&mut eff_root, b"src/lib.rt");
             }
-            if !scales_core::is_safe_rel_path(&eff_root) {
-                return Err(fs_ops::make_err(b"ERR InvalidCrateRoot: unsafe dependency crate root\n"));
+            if !scales_core::is_safe_rel_path(&eff_root) || scales_manifest::path_starts_with_skip_dir(&eff_root) {
+                return Err(scales_manifest::make_err(b"ERR InvalidCrateRoot: unsafe dependency crate root\n"));
             }
-            let real_root_file = fs_ops::join_posix_path(&dep_dir, &eff_root);
-            let _ = fs_ops::safe_read_regular_file(&real_root_file, MAX_SPEC_BYTES)?;
-            // Bind root_path to the true normalized relative path from ws_root (never a forged <crate_name>/ prefix)
+            let real_root_file = scales_manifest::join_posix_path(&dep_dir, &eff_root);
+            let _ = scales_fs::safe_read_regular_file(&real_root_file, MAX_SPEC_BYTES)?;
             c.root_path = if dep_rel_ws.len() > 0 {
-                fs_ops::join_posix_path(&dep_rel_ws, &eff_root)
+                scales_manifest::join_posix_path(&dep_rel_ws, &eff_root)
             } else {
                 eff_root
             };
+            let sub_aliases = queue_sub_dep_paths(
+                ws_root,
+                &root_copy,
+                &dep_dir,
+                &dep_rel_ws,
+                &parsed.dep_paths[di],
+                &mut visited_dirs,
+                &mut queue,
+            )?;
             crates.push(c);
             dep_names.push(parsed.dep_names[di].clone());
             crate_dirs.push(norm_this_dir.clone());
-            crate_under_ws.push(is_under_ws);
-            let mut sub_aliases: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-            let mut sub: usize = 0;
-            while sub < parsed.dep_paths[di].len() {
-                let rel_sub = &parsed.dep_paths[di][sub].1;
-                let (next_dir, next_rel_from_dep) = fs_ops::verify_rel_dir_no_symlink(&dep_dir, rel_sub)?;
-                let combined_rel = if dep_rel_ws.len() > 0 {
-                    fs_ops::join_posix_path(&dep_rel_ws, &next_rel_from_dep)
-                } else {
-                    next_rel_from_dep
-                };
-                let (_, next_rel_ws) = fs_ops::verify_rel_dir_no_symlink(ws_root, &combined_rel)?;
-                let norm_next_dir = if next_rel_ws.len() > 0 {
-                    fs_ops::join_posix_path(ws_root, &next_rel_ws)
-                } else {
-                    root_copy.clone()
-                };
-                sub_aliases.push((parsed.dep_paths[di][sub].0.clone(), norm_next_dir.clone()));
-                if !bytes_in_vec_list(&visited_dirs, &norm_next_dir) {
-                    visited_dirs.push(norm_next_dir.clone());
-                    queue.push((next_dir, next_rel_ws));
-                }
-                sub += 1;
-            }
             dep_alias_dirs.push(sub_aliases);
             di += 1;
         }
     }
 
-    // Walk workspace directories: enforce forbidden build.rs, lint specs, compute canonical contract_hash
+    if crates.len() == 0 {
+        return Err(scales_manifest::make_err(b"ERR EmptyWorkspace: no crate found in Scales.toml\n"));
+    }
+
     if is_inline_multi_crate {
-        // Multi-crate [[crate]] manifest at ws_root: match core/src/main.rt find_spec_owner semantics
-        let files = fs_ops::walk_workspace_files(ws_root)?;
-        let mut per_crate_tokens: Vec<Vec<u8>> = Vec::new();
-        let mut c0: usize = 0;
-        while c0 < crates.len() {
-            per_crate_tokens.push(Vec::new());
-            c0 += 1;
-        }
-        let mut fi: usize = 0;
-        while fi < files.len() {
-            if scales_core::is_forbidden_build_hook(&files[fi]) {
-                return Err(fs_ops::make_err(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
-            }
-            if is_spec_file(&files[fi]) {
-                let owner = find_spec_owner(&crates, &files[fi]);
-                let full_spec = fs_ops::join_posix_path(ws_root, &files[fi]);
-                let spec_bytes = fs_ops::safe_read_regular_file(&full_spec, MAX_SPEC_BYTES)?;
-                let spec_lines = split_lines(&spec_bytes);
-                lint_spec_file_lines(&spec_lines)?;
-                let mut in_bc = false;
-                let mut sl: usize = 0;
-                while sl < spec_lines.len() {
-                    push_normalized_tokens(&mut per_crate_tokens[owner], &spec_lines[sl], &mut in_bc);
-                    sl += 1;
-                }
-            }
-            fi += 1;
-        }
-        // Only walk external path-dep crate_dirs outside ws_root (in-workspace subdirs were already walked above)
-        let mut ci_ext: usize = 0;
-        while ci_ext < crates.len() {
-            if !crate_under_ws[ci_ext] {
-                let ext_files = fs_ops::walk_workspace_files(&crate_dirs[ci_ext])?;
-                let mut ef: usize = 0;
-                while ef < ext_files.len() {
-                    if scales_core::is_forbidden_build_hook(&ext_files[ef]) {
-                        return Err(fs_ops::make_err(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
-                    }
-                    if is_spec_file(&ext_files[ef]) {
-                        let full_spec = fs_ops::join_posix_path(&crate_dirs[ci_ext], &ext_files[ef]);
-                        let spec_bytes = fs_ops::safe_read_regular_file(&full_spec, MAX_SPEC_BYTES)?;
-                        let spec_lines = split_lines(&spec_bytes);
-                        lint_spec_file_lines(&spec_lines)?;
-                        let mut in_bc = false;
-                        let mut sl: usize = 0;
-                        while sl < spec_lines.len() {
-                            push_normalized_tokens(&mut per_crate_tokens[ci_ext], &spec_lines[sl], &mut in_bc);
-                            sl += 1;
-                        }
-                    }
-                    ef += 1;
-                }
-            }
-            ci_ext += 1;
-        }
-        let mut c1: usize = 0;
-        while c1 < crates.len() {
-            if per_crate_tokens[c1].len() > 0 {
-                crates[c1].contract_hash = fnv1a_hex16(&per_crate_tokens[c1]);
-            }
-            c1 += 1;
-        }
+        hash_inline_multi_crate_workspace(ws_root, &mut crates)?;
     } else {
-        let mut ci: usize = 0;
-        while ci < crates.len() {
-            let files = fs_ops::walk_workspace_files(&crate_dirs[ci])?;
-            let mut norm_tokens: Vec<u8> = Vec::new();
-            let mut fi: usize = 0;
-            while fi < files.len() {
-                if scales_core::is_forbidden_build_hook(&files[fi]) {
-                    return Err(fs_ops::make_err(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
-                }
-                if is_spec_file(&files[fi]) {
-                    let full_spec = fs_ops::join_posix_path(&crate_dirs[ci], &files[fi]);
-                    let spec_bytes = fs_ops::safe_read_regular_file(&full_spec, MAX_SPEC_BYTES)?;
-                    let spec_lines = split_lines(&spec_bytes);
-                    lint_spec_file_lines(&spec_lines)?;
-                    let mut in_bc = false;
-                    let mut sl: usize = 0;
-                    while sl < spec_lines.len() {
-                        push_normalized_tokens(&mut norm_tokens, &spec_lines[sl], &mut in_bc);
-                        sl += 1;
-                    }
-                }
-                fi += 1;
-            }
-            if norm_tokens.len() > 0 {
-                crates[ci].contract_hash = fnv1a_hex16(&norm_tokens);
-            }
-            ci += 1;
-        }
+        hash_per_crate_workspace(&mut crates, &crate_dirs)?;
     }
 
     // Optional Scales.lock contract_hash binding: fail closed if Scales.lock exists as symlink/dir/oversized!
-    let lock_path = fs_ops::join_posix_path(ws_root, b"Scales.lock");
-    if fs_ops::path_exists_lstat(&lock_path)? {
-        let lock_bytes = fs_ops::safe_read_regular_file(&lock_path, MAX_MANIFEST_BYTES)?;
-        let lock_lines = split_lines(&lock_bytes);
-        let mut lock_sec: u64 = 0;
-        let mut pending_name: Vec<u8> = Vec::new();
-        let mut pending_hash: Vec<u8> = Vec::new();
-        let mut li: usize = 0;
-        while li < lock_lines.len() {
-            let line = strip_toml_comment(&lock_lines[li]);
-            if line.len() == 0 {
-                li += 1;
-                continue;
-            }
-            if line[0] == 91 {
-                if pending_name.len() > 0 && pending_hash.len() > 0 {
-                    if let Some(cidx) = find_crate_index(&crates, &pending_name) {
-                        crates[cidx].locked_contract_hash = pending_hash.clone();
-                    }
-                }
-                pending_name = Vec::new();
-                pending_hash = Vec::new();
-                lock_sec = parse_toml_section(&line);
-                li += 1;
-                continue;
-            }
-            if lock_sec == 5 {
-                let lname = extract_quoted_value(&line, b"name");
-                if lname.len() > 0 {
-                    pending_name = lname;
-                }
-                let lhash = extract_quoted_value(&line, b"contract_hash");
-                if lhash.len() > 0 {
-                    pending_hash = lhash;
-                }
-            }
-            li += 1;
-        }
-        if pending_name.len() > 0 && pending_hash.len() > 0 {
-            if let Some(cidx) = find_crate_index(&crates, &pending_name) {
-                crates[cidx].locked_contract_hash = pending_hash;
-            }
-        }
+    let lock_path = scales_manifest::join_posix_path(ws_root, b"Scales.lock");
+    if scales_fs::path_exists_lstat(&lock_path)? {
+        let lock_bytes = scales_fs::safe_read_regular_file(&lock_path, MAX_MANIFEST_BYTES)?;
+        let lock_lines = scales_manifest::split_lines(&lock_bytes);
+        scales_manifest::apply_lockfile_lines(&lock_lines, &mut crates)?;
     }
 
-    // Resolve dependency names (including aliased path deps) -> crate indices; FAIL CLOSED on unresolved deps!
-    let mut cj: usize = 0;
-    while cj < crates.len() {
-        let mut dj: usize = 0;
-        while dj < dep_names[cj].len() {
-            let dkey = &dep_names[cj][dj];
-            let mut resolved_idx: Option<usize> = None;
-            // First check if dkey is a path-dep alias pointing to a loaded crate_dir
-            let mut ai: usize = 0;
-            while ai < dep_alias_dirs[cj].len() {
-                if scales_core::bytes_eq(&dep_alias_dirs[cj][ai].0, dkey) {
-                    let target_dir = &dep_alias_dirs[cj][ai].1;
-                    let mut k: usize = 0;
-                    while k < crate_dirs.len() {
-                        if scales_core::bytes_eq(&crate_dirs[k], target_dir) {
-                            resolved_idx = Some(k);
-                            break;
-                        }
-                        k += 1;
-                    }
-                    break;
-                }
-                ai += 1;
-            }
-            if resolved_idx.is_none() {
-                resolved_idx = find_crate_index(&crates, dkey);
-            }
-            match resolved_idx {
-                Some(target_idx) => crates[cj].deps.push(target_idx),
-                None => return Err(fs_ops::make_err(b"ERR UnresolvedDependency: declared dependency not found in workspace\n")),
-            }
-            dj += 1;
-        }
-        cj += 1;
-    }
+    resolve_all_workspace_deps(&mut crates, &dep_names, &dep_alias_dirs, &crate_dirs)?;
 
     // Dispatch all formal invariants directly to proved #[total] scales_core!
     if let Err(_) = scales_core::check_unique_names(&crates) {
-        return Err(fs_ops::make_err(b"ERR InvalidOrDuplicateCrateName\n"));
+        return Err(scales_manifest::make_err(b"ERR InvalidOrDuplicateCrateName\n"));
     }
     if let Err(_) = scales_core::check_crate_roots(&crates) {
-        return Err(fs_ops::make_err(b"ERR InvalidCrateRoot\n"));
+        return Err(scales_manifest::make_err(b"ERR InvalidCrateRoot\n"));
     }
     let order = match scales_core::topo_sort_postorder(&crates) {
         Ok(o) => o,
-        Err(_) => return Err(fs_ops::make_err(b"ERR DependencyCycle\n")),
+        Err(_) => return Err(scales_manifest::make_err(b"ERR DependencyCycle\n")),
     };
     if let Err(_) = scales_core::check_trust_closure(&crates, true, &allowed_axioms, &allow_unproved) {
-        return Err(fs_ops::make_err(b"ERR TrustClosureViolation\n"));
+        return Err(scales_manifest::make_err(b"ERR TrustClosureViolation\n"));
     }
     if let Err(_) = scales_core::check_contract_drift(&crates) {
-        return Err(fs_ops::make_err(b"ERR ContractDrift\n"));
+        return Err(scales_manifest::make_err(b"ERR ContractDrift\n"));
     }
 
     Ok(LoadedWorkspace {
@@ -1230,83 +510,64 @@ fn load_and_verify_workspace(ws_root: &[u8]) -> Result<LoadedWorkspace, Vec<u8>>
     })
 }
 
-fn exe_basename_allowlisted(exe: &[u8]) -> bool {
-    if exe.len() == 0 || exe[0] != 47 {
-        return false;
-    }
-    let mut i: usize = 0;
-    let mut last_slash: usize = 0;
-    while i < exe.len() {
-        if exe[i] == 0 {
-            return false;
-        }
-        if exe[i] == 47 {
-            last_slash = i;
-        }
-        i += 1;
-    }
-    let base = exe.split_at(last_slash + 1).1;
-    scales_core::bytes_eq(base, b"rattle") || scales_core::bytes_eq(base, b"antt-core")
-}
-
+#[unconfined]
 fn spawn_allowlisted(
     exe: &[u8],
     extra_args: &[Vec<u8>],
     mem_limit_bytes: u64,
     expected_sha256: Option<&[u8]>,
 ) -> Result<i32, Vec<u8>> {
-    if !exe_basename_allowlisted(exe) {
-        return Err(fs_ops::make_err(b"ERR DisallowedBinary: exec only permits absolute paths to rattle or antt-core\n"));
+    if !scales_manifest::exe_basename_allowlisted(exe) {
+        return Err(scales_manifest::make_err(
+            b"ERR DisallowedBinary: exec only permits absolute paths to rattle or antt-core\n",
+        ));
     }
     if mem_limit_bytes > 0
         && (mem_limit_bytes < MIN_MEM_LIMIT_MB * 1024 * 1024
             || mem_limit_bytes > MAX_MEM_LIMIT_MB * 1024 * 1024)
     {
-        return Err(fs_ops::make_err(b"ERR UnsafeMemLimit: mem-limit-mb out of safe bounds\n"));
+        return Err(scales_manifest::make_err(b"ERR UnsafeMemLimit: mem-limit-mb out of safe bounds\n"));
     }
     let pin_bytes: &[u8] = match expected_sha256 {
         Some(pin) => {
-            if !is_hex_sha64(pin) {
-                return Err(fs_ops::make_err(b"ERR InvalidSha256Pin: expected 64-char lowercase hex SHA-256\n"));
+            if !scales_manifest::is_hex_sha64(pin) {
+                return Err(scales_manifest::make_err(
+                    b"ERR InvalidSha256Pin: expected 64-char lowercase hex SHA-256\n",
+                ));
             }
             pin
         }
         None => b"",
     };
-    let mut blob: Vec<u8> = Vec::new();
-    scales_core::push_bytes(&mut blob, exe);
-    blob.push(0);
-    let mut i: usize = 0;
-    while i < extra_args.len() {
-        let mut k: usize = 0;
-        while k < extra_args[i].len() {
-            if extra_args[i][k] == 0 {
-                return Err(fs_ops::make_err(b"ERR InvalidArg: NUL byte in argv\n"));
-            }
-            blob.push(extra_args[i][k]);
-            k += 1;
-        }
-        blob.push(0);
-        i += 1;
+    if extra_args.len() >= 512 {
+        return Err(scales_manifest::make_err(b"ERR TooManyArgs: exceeded 512 argv limit\n"));
     }
+    let blob = build_argv_blob(exe, extra_args)?;
     let argc = 1 + extra_args.len();
     let rc = scales_spawn_wait(exe, &blob, argc, mem_limit_bytes, pin_bytes);
     if rc == -17 {
-        return Err(fs_ops::make_err(b"ERR ToolchainSha256Mismatch: sealed ELF digest does not match pinned SHA-256\n"));
+        return Err(scales_manifest::make_err(
+            b"ERR ToolchainSha256Mismatch: sealed ELF digest does not match pinned SHA-256\n",
+        ));
     }
     if rc < 0 {
-        return Err(fs_ops::make_err(b"ERR SpawnRejected: C spawn_shim rejected or failed to execute ELF binary\n"));
+        return Err(scales_manifest::make_err(
+            b"ERR SpawnRejected: C spawn_shim rejected or failed to execute ELF binary\n",
+        ));
     }
     Ok(rc)
 }
 
+#[unconfined]
 fn print_usage() {
-    let _ = fs_ops::write_stdout(
-        b"scales-native (Linux native runner: proved scales_core + scales_sha256 + audited spawn_shim)\n\
+    let _ = scales_fs::write_stdout(
+        b"scales-native (Linux native runner: proved scales_core + scales_sha256 + scales_manifest + scales_fs + scales_audit + audited spawn_shim)\n\
 Usage:\n\
   scales-native --help\n\
   scales-native rlimit\n\
   scales-native hash <file_or_dir>\n\
+  scales-native audit-elf <elf_binary>\n\
+  scales-native audit-source <rt_or_antt_file>\n\
   scales-native purge <workspace_dir> <rel_cache_path>\n\
   scales-native check [workspace_dir]\n\
   scales-native plan [workspace_dir] [--unproved]\n\
@@ -1336,21 +597,21 @@ fn main() -> u8 {
     let cmd = &raw_args[1];
 
     if scales_core::bytes_eq(cmd, b"rlimit") {
-        match fs_ops::query_rlimit_as() {
+        match scales_fs::query_rlimit_as() {
             Ok((cur, max)) => {
                 let mut line: Vec<u8> = Vec::new();
                 scales_core::push_bytes(&mut line, b"RLIMIT_AS cur=");
-                let cur_s = fs_ops::format_u64_decimal(cur);
+                let cur_s = scales_manifest::format_u64_decimal(cur);
                 scales_core::push_bytes(&mut line, &cur_s);
                 scales_core::push_bytes(&mut line, b" max=");
-                let max_s = fs_ops::format_u64_decimal(max);
+                let max_s = scales_manifest::format_u64_decimal(max);
                 scales_core::push_bytes(&mut line, &max_s);
                 line.push(10);
-                let _ = fs_ops::write_stdout(&line);
+                let _ = scales_fs::write_stdout(&line);
                 return 0;
             }
             Err(e) => {
-                let _ = fs_ops::write_stderr(&e);
+                let _ = scales_fs::write_stderr(&e);
                 return 1;
             }
         }
@@ -1358,21 +619,75 @@ fn main() -> u8 {
 
     if scales_core::bytes_eq(cmd, b"hash") {
         if raw_args.len() != 3 {
-            let _ = fs_ops::write_stderr(b"ERR Usage: scales-native hash <file_or_dir>\n");
+            let _ = scales_fs::write_stderr(b"ERR Usage: scales-native hash <file_or_dir>\n");
             return 2;
         }
-        match fs_ops::hash_path_sha256_hex(&raw_args[2]) {
+        match scales_fs::hash_path_sha256_hex(&raw_args[2]) {
             Ok(hex) => {
                 let mut out: Vec<u8> = Vec::new();
                 scales_core::push_bytes(&mut out, &hex);
                 scales_core::push_bytes(&mut out, b"  ");
                 scales_core::push_bytes(&mut out, &raw_args[2]);
                 out.push(10);
-                let _ = fs_ops::write_stdout(&out);
+                let _ = scales_fs::write_stdout(&out);
                 return 0;
             }
             Err(e) => {
-                let _ = fs_ops::write_stderr(&e);
+                let _ = scales_fs::write_stderr(&e);
+                return 1;
+            }
+        }
+    }
+
+    if scales_core::bytes_eq(cmd, b"audit-elf") {
+        if raw_args.len() != 3 {
+            let _ = scales_fs::write_stderr(b"ERR Usage: scales-native audit-elf <elf_binary>\n");
+            return 2;
+        }
+        match scales_fs::safe_read_regular_file(&raw_args[2], 512 * 1024 * 1024) {
+            Ok(data) => {
+                let res = scales_audit::audit_elf64_bytes(&data);
+                let line = scales_audit::format_elf64_audit_line(&res);
+                let _ = scales_fs::write_stdout(&line);
+                if !res.static_clean {
+                    let _ = scales_fs::write_stderr(b"ERR Elf64AuditFailed\n");
+                    return 1;
+                }
+                let _ = scales_fs::write_stdout(b"OK\n");
+                return 0;
+            }
+            Err(e) => {
+                let _ = scales_fs::write_stderr(&e);
+                return 1;
+            }
+        }
+    }
+
+    if scales_core::bytes_eq(cmd, b"audit-source") {
+        if raw_args.len() != 3 {
+            let _ = scales_fs::write_stderr(b"ERR Usage: scales-native audit-source <rt_or_antt_file>\n");
+            return 2;
+        }
+        match scales_fs::safe_read_regular_file(&raw_args[2], MAX_SPEC_BYTES) {
+            Ok(data) => {
+                let is_antt = scales_manifest::ends_with(&raw_args[2], b".antt");
+                let findings = scales_audit::audit_source_bytes(&data, is_antt);
+                let mut fi: usize = 0;
+                while fi < findings.len() {
+                    let _ = scales_fs::write_stdout(b"FINDING ");
+                    let _ = scales_fs::write_stdout(&findings[fi]);
+                    let _ = scales_fs::write_stdout(b"\n");
+                    fi += 1;
+                }
+                if findings.len() > 0 {
+                    let _ = scales_fs::write_stderr(b"ERR SourceAuditFindings\n");
+                    return 1;
+                }
+                let _ = scales_fs::write_stdout(b"OK\n");
+                return 0;
+            }
+            Err(e) => {
+                let _ = scales_fs::write_stderr(&e);
                 return 1;
             }
         }
@@ -1380,20 +695,20 @@ fn main() -> u8 {
 
     if scales_core::bytes_eq(cmd, b"purge") {
         if raw_args.len() != 4 {
-            let _ = fs_ops::write_stderr(b"ERR Usage: scales-native purge <workspace_dir> <rel_cache_path>\n");
+            let _ = scales_fs::write_stderr(b"ERR Usage: scales-native purge <workspace_dir> <rel_cache_path>\n");
             return 2;
         }
-        match fs_ops::safe_purge_cache(&raw_args[2], &raw_args[3]) {
+        match scales_fs::safe_purge_cache(&raw_args[2], &raw_args[3]) {
             Ok(true) => {
-                let _ = fs_ops::write_stdout(b"PURGED_OK\n");
+                let _ = scales_fs::write_stdout(b"PURGED_OK\n");
                 return 0;
             }
             Ok(false) => {
-                let _ = fs_ops::write_stdout(b"ABSENT_OK\n");
+                let _ = scales_fs::write_stdout(b"ABSENT_OK\n");
                 return 0;
             }
             Err(e) => {
-                let _ = fs_ops::write_stderr(&e);
+                let _ = scales_fs::write_stderr(&e);
                 return 1;
             }
         }
@@ -1405,7 +720,7 @@ fn main() -> u8 {
             Ok(ws) => {
                 let mut out: Vec<u8> = Vec::new();
                 scales_core::push_bytes(&mut out, b"CHECK_OK crates=");
-                let n_s = fs_ops::format_u64_decimal(ws.crates.len() as u64);
+                let n_s = scales_manifest::format_u64_decimal(ws.crates.len() as u64);
                 scales_core::push_bytes(&mut out, &n_s);
                 scales_core::push_bytes(&mut out, b" order=");
                 let mut i: usize = 0;
@@ -1413,15 +728,18 @@ fn main() -> u8 {
                     if i > 0 {
                         out.push(44);
                     }
-                    scales_core::push_bytes(&mut out, &ws.crates[ws.order[i]].name);
+                    let cid = ws.order[i];
+                    if cid < ws.crates.len() {
+                        scales_core::push_bytes(&mut out, &ws.crates[cid].name);
+                    }
                     i += 1;
                 }
                 out.push(10);
-                let _ = fs_ops::write_stdout(&out);
+                let _ = scales_fs::write_stdout(&out);
                 return 0;
             }
             Err(e) => {
-                let _ = fs_ops::write_stderr(&e);
+                let _ = scales_fs::write_stderr(&e);
                 return 1;
             }
         }
@@ -1438,7 +756,7 @@ fn main() -> u8 {
             } else if scales_core::bytes_eq(&raw_args[i], b"--proved") {
                 proved = true;
             } else if raw_args[i].len() > 0 && raw_args[i][0] == 45 {
-                let _ = fs_ops::write_stderr(b"ERR UnknownOption: unexpected flag in plan\n");
+                let _ = scales_fs::write_stderr(b"ERR UnknownOption: unexpected flag in plan\n");
                 return 2;
             } else {
                 ws_dir = raw_args[i].clone();
@@ -1450,18 +768,18 @@ fn main() -> u8 {
                 let steps = scales_core::emit_verified_plan(&ws.crates, &ws.order, proved);
                 let mut s: usize = 0;
                 while s < steps.len() {
-                    if !fs_ops::write_stdout(&steps[s].payload) || !fs_ops::write_stdout(b"\n") {
+                    if !scales_fs::write_stdout(&steps[s].payload) || !scales_fs::write_stdout(b"\n") {
                         return 1;
                     }
                     s += 1;
                 }
-                if !fs_ops::write_stdout(b"OK\n") {
+                if !scales_fs::write_stdout(b"OK\n") {
                     return 1;
                 }
                 return 0;
             }
             Err(e) => {
-                let _ = fs_ops::write_stderr(&e);
+                let _ = scales_fs::write_stderr(&e);
                 return 1;
             }
         }
@@ -1480,7 +798,7 @@ fn main() -> u8 {
                 proved = true;
                 i += 1;
             } else if raw_args[i].len() > 0 && raw_args[i][0] == 45 {
-                let _ = fs_ops::write_stderr(b"ERR UnknownOption: unexpected flag in purge-plan\n");
+                let _ = scales_fs::write_stderr(b"ERR UnknownOption: unexpected flag in purge-plan\n");
                 return 2;
             } else {
                 ws_dir = raw_args[i].clone();
@@ -1491,7 +809,7 @@ fn main() -> u8 {
         let ws = match load_and_verify_workspace(&ws_dir) {
             Ok(w) => w,
             Err(e) => {
-                let _ = fs_ops::write_stderr(&e);
+                let _ = scales_fs::write_stderr(&e);
                 return 1;
             }
         };
@@ -1502,45 +820,47 @@ fn main() -> u8 {
         let mut s: usize = 0;
         while s < steps.len() {
             if steps[s].kind_tag == scales_core::TAG_PURGE_CACHE {
-                match fs_ops::safe_purge_cache(&ws_dir, &steps[s].cache_target) {
+                match scales_fs::safe_purge_cache(&ws_dir, &steps[s].cache_target) {
                     Ok(removed) => {
-                        if removed {
+                        if removed && purged_count < 18446744073709551615 {
                             purged_count += 1;
                         }
-                        let full_target = fs_ops::join_posix_path(&ws_dir, &steps[s].cache_target);
-                        match fs_ops::path_exists_lstat(&full_target) {
+                        let full_target = scales_manifest::join_posix_path(&ws_dir, &steps[s].cache_target);
+                        match scales_fs::path_exists_lstat(&full_target) {
                             Ok(false) => {}
                             _ => {
-                                let _ = fs_ops::write_stderr(b"ERR CacheStillPresent: cache target survived purge\n");
+                                let _ = scales_fs::write_stderr(b"ERR CacheStillPresent: cache target survived purge\n");
                                 return 1;
                             }
                         }
-                        let _ = fs_ops::write_stdout(b"PURGED ");
-                        let _ = fs_ops::write_stdout(&steps[s].cache_target);
-                        let _ = fs_ops::write_stdout(b"\n");
+                        let _ = scales_fs::write_stdout(b"PURGED ");
+                        let _ = scales_fs::write_stdout(&steps[s].cache_target);
+                        let _ = scales_fs::write_stdout(b"\n");
                     }
                     Err(e) => {
-                        let _ = fs_ops::write_stderr(&e);
+                        let _ = scales_fs::write_stderr(&e);
                         return 1;
                     }
                 }
             } else {
-                pending_exec += 1;
-                let _ = fs_ops::write_stdout(&steps[s].payload);
-                let _ = fs_ops::write_stdout(b"\n");
+                if pending_exec < 18446744073709551615 {
+                    pending_exec += 1;
+                }
+                let _ = scales_fs::write_stdout(&steps[s].payload);
+                let _ = scales_fs::write_stdout(b"\n");
             }
             s += 1;
         }
 
         let mut out: Vec<u8> = Vec::new();
         scales_core::push_bytes(&mut out, b"PURGE_PLAN_OK purged=");
-        let pg_s = fs_ops::format_u64_decimal(purged_count);
+        let pg_s = scales_manifest::format_u64_decimal(purged_count);
         scales_core::push_bytes(&mut out, &pg_s);
         scales_core::push_bytes(&mut out, b" pending_exec=");
-        let pe_s = fs_ops::format_u64_decimal(pending_exec);
+        let pe_s = scales_manifest::format_u64_decimal(pending_exec);
         scales_core::push_bytes(&mut out, &pe_s);
         out.push(10);
-        let _ = fs_ops::write_stdout(&out);
+        let _ = scales_fs::write_stdout(&out);
         return 0;
     }
 
@@ -1548,61 +868,76 @@ fn main() -> u8 {
         let mut idx: usize = 2;
         let mut mem_limit_bytes: u64 = 0;
         let mut sha_pin: Option<Vec<u8>> = None;
+        let mut lock_path_arg: Option<Vec<u8>> = None;
         while idx < raw_args.len() {
             if scales_core::bytes_eq(&raw_args[idx], b"--mem-limit-mb") {
                 if idx + 1 >= raw_args.len() {
-                    let _ = fs_ops::write_stderr(b"ERR InvalidArg: --mem-limit-mb requires a value\n");
+                    let _ = scales_fs::write_stderr(b"ERR InvalidArg: --mem-limit-mb requires a value\n");
                     return 2;
                 }
                 mem_limit_bytes = match parse_mem_limit_mb(&raw_args[idx + 1]) {
                     Ok(v) => v,
                     Err(e) => {
-                        let _ = fs_ops::write_stderr(&e);
+                        let _ = scales_fs::write_stderr(&e);
                         return 2;
                     }
                 };
                 idx += 2;
             } else if scales_core::bytes_eq(&raw_args[idx], b"--sha256") {
-                if sha_pin.is_some() {
-                    let _ = fs_ops::write_stderr(b"ERR InvalidArg: --sha256 and --lock are mutually exclusive\n");
+                if sha_pin.is_some() || lock_path_arg.is_some() {
+                    let _ = scales_fs::write_stderr(b"ERR InvalidArg: --sha256 and --lock are mutually exclusive\n");
                     return 2;
                 }
                 if idx + 1 >= raw_args.len() {
-                    let _ = fs_ops::write_stderr(b"ERR InvalidArg: --sha256 requires a 64-hex digest\n");
+                    let _ = scales_fs::write_stderr(b"ERR InvalidArg: --sha256 requires a 64-hex digest\n");
                     return 2;
                 }
                 sha_pin = Some(raw_args[idx + 1].clone());
                 idx += 2;
             } else if scales_core::bytes_eq(&raw_args[idx], b"--lock") {
-                if sha_pin.is_some() {
-                    let _ = fs_ops::write_stderr(b"ERR InvalidArg: --sha256 and --lock are mutually exclusive\n");
+                if sha_pin.is_some() || lock_path_arg.is_some() {
+                    let _ = scales_fs::write_stderr(b"ERR InvalidArg: --sha256 and --lock are mutually exclusive\n");
                     return 2;
                 }
                 if idx + 1 >= raw_args.len() {
-                    let _ = fs_ops::write_stderr(b"ERR InvalidArg: --lock requires a Scales.lock path\n");
+                    let _ = scales_fs::write_stderr(b"ERR InvalidArg: --lock requires a Scales.lock path\n");
                     return 2;
                 }
-                match parse_lockfile_toolchain_sha256(&raw_args[idx + 1]) {
-                    Ok(Some(pin)) => sha_pin = Some(pin),
-                    Ok(None) => {
-                        let _ = fs_ops::write_stderr(b"ERR MissingPin: Scales.lock does not pin rattle_toolchain_sha256\n");
-                        return 1;
-                    }
-                    Err(e) => {
-                        let _ = fs_ops::write_stderr(&e);
-                        return 1;
-                    }
-                }
+                lock_path_arg = Some(raw_args[idx + 1].clone());
                 idx += 2;
             } else {
                 break;
             }
         }
         if idx >= raw_args.len() {
-            let _ = fs_ops::write_stderr(b"ERR Usage: scales-native exec [--mem-limit-mb <MB>] [--sha256 <64hex> | --lock <Scales.lock>] <abs_bin> [args...]\n");
+            let _ = scales_fs::write_stderr(
+                b"ERR Usage: scales-native exec [--mem-limit-mb <MB>] [--sha256 <64hex> | --lock <Scales.lock>] <abs_bin> [args...]\n",
+            );
             return 2;
         }
         let exe = &raw_args[idx];
+        if let Some(lp) = &lock_path_arg {
+            if !scales_manifest::exe_basename_allowlisted(exe) {
+                let _ = scales_fs::write_stderr(b"ERR DisallowedExe: only absolute rattle or antt-core permitted\n");
+                return 1;
+            }
+            let is_antt_core = scales_manifest::ends_with(exe, b"/antt-core");
+            match parse_lockfile_pin_sha256(lp, is_antt_core) {
+                Ok(Some(pin)) => sha_pin = Some(pin),
+                Ok(None) => {
+                    if is_antt_core {
+                        let _ = scales_fs::write_stderr(b"ERR MissingPin: Scales.lock does not pin antt_core_sha256\n");
+                    } else {
+                        let _ = scales_fs::write_stderr(b"ERR MissingPin: Scales.lock does not pin rattle_toolchain_sha256\n");
+                    }
+                    return 1;
+                }
+                Err(e) => {
+                    let _ = scales_fs::write_stderr(&e);
+                    return 1;
+                }
+            }
+        }
         let mut extra: Vec<Vec<u8>> = Vec::new();
         let mut j = idx + 1;
         while j < raw_args.len() {
@@ -1616,12 +951,12 @@ fn main() -> u8 {
         match spawn_allowlisted(exe, &extra, mem_limit_bytes, pin_slice) {
             Ok(code) => return (code & 255) as u8,
             Err(e) => {
-                let _ = fs_ops::write_stderr(&e);
+                let _ = scales_fs::write_stderr(&e);
                 return 1;
             }
         }
     }
 
-    let _ = fs_ops::write_stderr(b"ERR UnknownCommand: run scales-native --help\n");
+    let _ = scales_fs::write_stderr(b"ERR UnknownCommand: run scales-native --help\n");
     2
 }

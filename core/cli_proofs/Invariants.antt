@@ -1,0 +1,77 @@
+-- Loop invariants & termination measures for core/src/main.rt (scales_cli, 0 axioms)
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ⊤, ◌-◌, ◌≡◌, ◌≤◌
+from Rattle.scales_cli.crate.given use
+    copy_frame_slice-given,
+    spec_path_seen-given,
+    parse_wire_frames-given,
+    resolve_crate_deps-given,
+    attach_spec_hashes_and_deps-given,
+    lint_all_specs-given,
+    join_trimmed_hex_lines-given,
+    parse_transcript_records-given,
+    check_purge_targets-given
+
+abbrev pub copy_frame_slice {𝓁} : copy_frame_slice-given {𝓁, _}
+copy_frame_slice = record {
+    loop-k = λ now. now.k ≤ now.body_end;
+    loop-k-measure = λ now. now.body_end - now.k
+}
+
+abbrev pub spec_path_seen {𝓁} : spec_path_seen-given {𝓁, _}
+spec_path_seen = record {
+    loop-dup_idx = λ now. now.dup_idx ≤ length now.spec_files.now;
+    loop-dup_idx-measure = λ now. length now.spec_files - now.dup_idx
+}
+
+abbrev pub parse_wire_frames {𝓁} : parse_wire_frames-given {𝓁, _}
+parse_wire_frames = record {
+    loop-i = λ now. now.i ≤ length now.lines.now;
+    loop-i-measure = λ now. length now.lines - now.i;
+    loop-fi = λ now. now.fi ≤ length now.files_lines;
+    loop-fi-measure = λ now. length now.files_lines - now.fi
+}
+
+abbrev pub resolve_crate_deps {𝓁} : resolve_crate_deps-given {𝓁, _}
+resolve_crate_deps = record {
+    loop-di = λ now. now.di ≤ length now.dep_list.now;
+    loop-di-measure = λ now. length now.dep_list - now.di
+}
+
+abbrev pub attach_spec_hashes_and_deps {𝓁} : attach_spec_hashes_and_deps-given {𝓁, _}
+attach_spec_hashes_and_deps = record {
+    loop-c0 = λ now. (now.c0 ≤ length now.crates.old) × (length now.per_crate_tokens ≡ now.c0);
+    loop-c0-measure = λ now. length now.crates - now.c0;
+    loop-si = λ now. (now.si ≤ length now.spec_files.now) × (length now.per_crate_tokens ≡ length now.crates.old);
+    loop-si-measure = λ now. length now.spec_files - now.si;
+    loop-c1 = λ now. (now.c1 ≤ length now.crates.old) × (length now.crates.old ≡ length now.args.crates.old);
+    loop-c1-measure = λ now. length now.crates - now.c1;
+    loop-ci = λ now. (now.ci ≤ length now.crates.old) × (length now.crates.old ≡ length now.args.crates.old);
+    loop-ci-measure = λ now. length now.crates - now.ci
+}
+
+abbrev pub lint_all_specs {𝓁} : lint_all_specs-given {𝓁, _}
+lint_all_specs = record {
+    loop-fi = λ now. now.fi ≤ length now.spec_files.now;
+    loop-fi-measure = λ now. length now.spec_files - now.fi
+}
+
+abbrev pub join_trimmed_hex_lines {𝓁} : join_trimmed_hex_lines-given {𝓁, _}
+join_trimmed_hex_lines = record {
+    loop-i = λ now. now.i ≤ length now.lines.now;
+    loop-i-measure = λ now. length now.lines - now.i
+}
+
+abbrev pub parse_transcript_records {𝓁} : parse_transcript_records-given {𝓁, _}
+parse_transcript_records = record {
+    loop-i = λ now. (now.i ≤ length now.transcript_lines.now) × (length now.rec_targets ≡ length now.records);
+    loop-i-measure = λ now. length now.transcript_lines - now.i
+}
+
+abbrev pub check_purge_targets {𝓁} : check_purge_targets-given {𝓁, _}
+check_purge_targets = record {
+    loop-k = λ now. now.k ≤ length now.expected_plan.now;
+    loop-k-measure = λ now. length now.expected_plan - now.k
+}

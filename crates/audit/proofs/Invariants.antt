@@ -1,0 +1,103 @@
+-- Loop invariants & termination measures for crates/audit/src/lib.rt (scales_audit, 0 axioms)
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from RattleGenerated.Prelude use length, ℕ, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.scales_audit.crate.given use
+    count_dt_needed-given,
+    audit_elf64_bytes-given,
+    hex_decode_bytes-given,
+    line_is_strict_ascii_printable-given,
+    audit_verdict_axioms_lines-given,
+    has_trojan_bidi_or_invisible-given,
+    has_raw_cr-given,
+    has_cyrillic_or_greek_confusable-given,
+    contains_subslice-given,
+    has_standalone_qmark-given,
+    has_word_followed_by-given,
+    has_fixed_seed_hash_new-given,
+    audit_source_bytes-given
+
+abbrev pub count_dt_needed {𝓁} : count_dt_needed-given {𝓁, _}
+count_dt_needed = record {
+    loop-dyn_sz = λ now. (now.pos ≤ now.dyn_sz) × (now.needed ≤ 262144);
+    loop-dyn_sz-measure = λ now. now.dyn_sz - now.pos
+}
+
+abbrev pub audit_elf64_bytes {𝓁} : audit_elf64_bytes-given {𝓁, _}
+audit_elf64_bytes = record {
+    loop-i = λ now.
+        (now.i ≤ now.e_phnum)
+        × (now.load_count ≤ 1000000)
+        × (now.wx_segments ≤ 1000000)
+        × (now.dt_needed_count ≤ 1000262144);
+    loop-i-measure = λ now. now.e_phnum - now.i
+}
+
+abbrev pub hex_decode_bytes {𝓁} : hex_decode_bytes-given {𝓁, _}
+hex_decode_bytes = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub line_is_strict_ascii_printable {𝓁} : line_is_strict_ascii_printable-given {𝓁, _}
+line_is_strict_ascii_printable = record {
+    loop-i = λ now. now.i ≤ length now.line.now;
+    loop-i-measure = λ now. length now.line - now.i
+}
+
+abbrev pub audit_verdict_axioms_lines {𝓁} : audit_verdict_axioms_lines-given {𝓁, _}
+audit_verdict_axioms_lines = record {
+    loop-i = λ now. now.i ≤ length now.axiom_lines.now;
+    loop-i-measure = λ now. length now.axiom_lines - now.i
+}
+
+abbrev pub has_trojan_bidi_or_invisible {𝓁} : has_trojan_bidi_or_invisible-given {𝓁, _}
+has_trojan_bidi_or_invisible = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub has_raw_cr {𝓁} : has_raw_cr-given {𝓁, _}
+has_raw_cr = record {
+    loop-i = λ now. now.i ≤ length now.data.now;
+    loop-i-measure = λ now. length now.data - now.i
+}
+
+abbrev pub has_cyrillic_or_greek_confusable {𝓁} : has_cyrillic_or_greek_confusable-given {𝓁, _}
+has_cyrillic_or_greek_confusable = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub contains_subslice {𝓁} : contains_subslice-given {𝓁, _}
+contains_subslice = record {
+    loop-i = λ now. now.i ≤ now.hn;
+    loop-i-measure = λ now. now.hn - now.i
+}
+
+abbrev pub has_standalone_qmark {𝓁} : has_standalone_qmark-given {𝓁, _}
+has_standalone_qmark = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub has_word_followed_by {𝓁} : has_word_followed_by-given {𝓁, _}
+has_word_followed_by = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i
+}
+
+abbrev pub has_fixed_seed_hash_new {𝓁} : has_fixed_seed_hash_new-given {𝓁, _}
+has_fixed_seed_hash_new = record {
+    loop-i = λ now. now.i ≤ now.n;
+    loop-i-measure = λ now. now.n - now.i;
+    loop-p = λ now. (now.p ≤ now.n) × (now.depth ≤ 1000);
+    loop-p-measure = λ now. now.n - now.p
+}
+
+abbrev pub audit_source_bytes {𝓁} : audit_source_bytes-given {𝓁, _}
+audit_source_bytes = record {
+    loop-i = λ now. now.i ≤ length now.lines;
+    loop-i-measure = λ now. length now.lines - now.i
+}

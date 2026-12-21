@@ -22,6 +22,7 @@ except ImportError:  # Windows
 from runner.os_layer import (
     APP_NAME,
     _is_symlink_or_junction,
+    _safe_is_file,
     hash_tree,
     walk_workspace_files,
 )
@@ -56,6 +57,11 @@ DT_NULL = 0
 DT_NEEDED = 1
 DT_STRTAB = 5
 DT_STRSZ = 10
+DT_AUXILIARY = 0x7FFFFFFD
+DT_FILTER = 0x7FFFFFFF
+DT_AUDIT = 0x6FFFFEFC
+DT_DEPAUDIT = 0x6FFFFEFB
+_DYNAMIC_LOADER_TAGS = frozenset({DT_NEEDED, DT_AUXILIARY, DT_FILTER, DT_AUDIT, DT_DEPAUDIT})
 
 CONTENT_HASH_ROW_RE = re.compile(r"^--\s*content hash of\s+.+$")
 ANTT_CORE_PASSED_RE = re.compile(r"(?m)^\s*(?:passed|checked:\s*[1-9]\d*\s+items)\b")
@@ -66,6 +72,423 @@ _MAX_ELF_PHDR_BYTES = 16 * 1024 * 1024
 _MAX_ELF_DYN_BYTES = 4 * 1024 * 1024
 _MAX_ELF_INTERP_BYTES = 4096
 _MAX_ELF_NEEDED_NAME_BYTES = 4096
+_MAX_PROVED_GATE_ELF_BYTES = 32 * 1024 * 1024
+_MAX_PROVED_GATE_SOURCE_BYTES = 2 * 1024 * 1024
+_SCRUB_ENV_EXACT = frozenset(
+    {
+        "GLIBC_TUNABLES",
+        "GCONV_PATH",
+        "LOCPATH",
+        "NLSPATH",
+        "HOSTALIASES",
+        "RES_OPTIONS",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+    }
+)
+
+
+def _scrubbed_gate_env() -> dict[str, str]:
+    """Build a scrubbed child environment matching native/c/spawn_shim.c env filtering."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LD_", "MALLOC_")) and k not in _SCRUB_ENV_EXACT
+    }
+
+
+def _inspect_elf64_pure(path: Path) -> dict[str, object]:
+    """Single-source pure-Python ELF64 static/NX/W^X linkage inspector (bounded header/table reads, zero SHA-256)."""
+    if _is_symlink_or_junction(path):
+        return {
+            "is_elf64": False,
+            "static_clean": False,
+            "errors": [f"{APP_NAME}: refusing symlink binary during ELF64 audit: {path}"],
+        }
+    if not _safe_is_file(path):
+        return {
+            "is_elf64": False,
+            "static_clean": False,
+            "errors": [f"{APP_NAME}: ELF binary not found: {path}"],
+        }
+    try:
+        file_size = path.stat().st_size
+        errors: list[str] = []
+        with path.open("rb") as fh:
+            ehdr = fh.read(64)
+            if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF":
+                return {
+                    "size_bytes": file_size,
+                    "is_elf64": False,
+                    "static_clean": False,
+                    "errors": ["not an ELF binary"],
+                }
+            ei_class = ehdr[4]
+            ei_data = ehdr[5]
+            if ei_class != 2 or ei_data != 1:
+                return {
+                    "size_bytes": file_size,
+                    "is_elf64": False,
+                    "static_clean": False,
+                    "errors": [f"unsupported ELF format (class={ei_class}, endian={ei_data}; expected ELF64 LE)"],
+                }
+
+            e_type, e_machine = struct.unpack_from("<HH", ehdr, 16)
+            e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from("<HH", ehdr, 54)
+            if e_type not in (ET_EXEC, ET_DYN):
+                errors.append(f"unexpected ELF e_type={e_type} (expected ET_EXEC=2 or ET_DYN=3)")
+            if e_machine != EM_X86_64:
+                errors.append(f"unexpected ELF e_machine={e_machine} (expected EM_X86_64=62)")
+            ph_table_bytes = e_phentsize * e_phnum
+            if (
+                e_phnum == 0
+                or e_phnum > 4096
+                or e_phentsize != 56
+                or ph_table_bytes > _MAX_ELF_PHDR_BYTES
+                or e_phoff > file_size
+                or ph_table_bytes > file_size - e_phoff
+            ):
+                return {
+                    "size_bytes": file_size,
+                    "is_elf64": True,
+                    "e_type": e_type,
+                    "e_machine": e_machine,
+                    "static_clean": False,
+                    "errors": [*errors, "missing, truncated, or malformed ELF64 program header table"],
+                }
+
+            fh.seek(e_phoff)
+            ph_buf = fh.read(ph_table_bytes)
+            if len(ph_buf) < ph_table_bytes:
+                return {
+                    "size_bytes": file_size,
+                    "is_elf64": True,
+                    "e_type": e_type,
+                    "e_machine": e_machine,
+                    "static_clean": False,
+                    "errors": [*errors, "truncated ELF64 program header table read"],
+                }
+
+            pt_interp: str | None = None
+            dt_needed: list[str] = []
+            wx_segments = 0
+            gnu_stack_present = False
+            nx_stack = True
+            load_segments: list[tuple[int, int, int, int]] = []
+            dynamic_spans: list[tuple[int, int]] = []
+
+            for i in range(e_phnum):
+                off = i * e_phentsize
+                p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = struct.unpack_from(
+                    "<IIQQQQQQ", ph_buf, off
+                )
+                if p_type == PT_LOAD:
+                    if p_offset > file_size or p_filesz > file_size - p_offset:
+                        errors.append(
+                            f"out-of-bounds PT_LOAD segment (offset={p_offset}, filesz={p_filesz}, file_size={file_size})"
+                        )
+                    load_segments.append((p_vaddr, p_offset, p_filesz, p_flags))
+                    if (p_flags & PF_W) and (p_flags & PF_X):
+                        wx_segments += 1
+                elif p_type == PT_INTERP:
+                    if p_offset <= file_size and p_filesz <= file_size - p_offset:
+                        fh.seek(p_offset)
+                        raw_interp = fh.read(min(p_filesz, _MAX_ELF_INTERP_BYTES)).split(b"\x00", 1)[0]
+                        pt_interp = raw_interp.decode("utf-8", errors="replace")
+                    else:
+                        pt_interp = "<truncated>"
+                elif p_type == PT_DYNAMIC:
+                    dynamic_spans.append((p_offset, p_filesz))
+                elif p_type == PT_GNU_STACK:
+                    gnu_stack_present = True
+                    if (p_flags & PF_X) != 0:
+                        nx_stack = False
+
+            if not gnu_stack_present:
+                nx_stack = False
+
+            def _vaddr_to_file_offset(vaddr: int) -> int | None:
+                for lv, lo, lfsz, _ in load_segments:
+                    if lv <= vaddr < lv + lfsz:
+                        return lo + (vaddr - lv)
+                return None
+
+            for dyn_off, dyn_sz in dynamic_spans:
+                if (
+                    dyn_sz < 16
+                    or (dyn_sz % 16) != 0
+                    or dyn_off > file_size
+                    or dyn_sz > file_size - dyn_off
+                    or dyn_sz > _MAX_ELF_DYN_BYTES
+                ):
+                    errors.append(
+                        f"truncated or oversized PT_DYNAMIC segment (offset={dyn_off}, size={dyn_sz}, file_size={file_size})"
+                    )
+                    continue
+                fh.seek(dyn_off)
+                dyn_buf = fh.read(dyn_sz)
+                if len(dyn_buf) < dyn_sz:
+                    errors.append(
+                        f"truncated PT_DYNAMIC read (offset={dyn_off}, size={dyn_sz}, got={len(dyn_buf)})"
+                    )
+                    continue
+                needed_offsets: list[int] = []
+                strtab_vaddr: int | None = None
+                strtab_sz: int | None = None
+                pos = 0
+                while pos + 16 <= len(dyn_buf):
+                    d_tag, d_val = struct.unpack_from("<qQ", dyn_buf, pos)
+                    pos += 16
+                    if d_tag == DT_NULL:
+                        break
+                    if d_tag in _DYNAMIC_LOADER_TAGS:
+                        needed_offsets.append(int(d_val))
+                    elif d_tag == DT_STRTAB:
+                        strtab_vaddr = int(d_val)
+                    elif d_tag == DT_STRSZ:
+                        strtab_sz = int(d_val)
+                str_file_off = _vaddr_to_file_offset(strtab_vaddr) if strtab_vaddr is not None else None
+                for n_off in needed_offsets:
+                    if str_file_off is not None and str_file_off + n_off < file_size:
+                        end_bound = min(file_size, str_file_off + strtab_sz) if strtab_sz else file_size
+                        read_len = min(max(0, end_bound - (str_file_off + n_off)), _MAX_ELF_NEEDED_NAME_BYTES)
+                        fh.seek(str_file_off + n_off)
+                        raw_lib = fh.read(read_len).split(b"\x00", 1)[0]
+                        dt_needed.append(raw_lib.decode("utf-8", errors="replace"))
+                    else:
+                        dt_needed.append(f"<strtab+0x{n_off:x}>")
+    except OSError as exc:
+        return {
+            "is_elf64": False,
+            "static_clean": False,
+            "errors": [f"{APP_NAME}: failed reading ELF binary {path}: {exc}"],
+        }
+
+    if not load_segments:
+        errors.append("ELF64 has zero PT_LOAD segments")
+    if pt_interp is not None:
+        errors.append(f"dynamic loader PT_INTERP present: {pt_interp}")
+    if dt_needed:
+        errors.append(f"dynamic shared libraries DT_NEEDED present: {dt_needed}")
+    if not gnu_stack_present:
+        errors.append("missing PT_GNU_STACK segment (stack NX not explicitly enforced)")
+    elif not nx_stack:
+        errors.append("executable PT_GNU_STACK detected (NX violated)")
+    if wx_segments > 0:
+        errors.append(f"{wx_segments} writable+executable (W^X violation) PT_LOAD segment(s)")
+
+    return {
+        "size_bytes": file_size,
+        "is_elf64": True,
+        "e_type": e_type,
+        "e_machine": e_machine,
+        "pt_interp": pt_interp,
+        "dt_needed": dt_needed,
+        "gnu_stack_present": gnu_stack_present,
+        "nx_stack": nx_stack,
+        "wx_segments": wx_segments,
+        "static_clean": (len(errors) == 0),
+        "errors": errors,
+    }
+
+
+def _is_static_elf64_binary(path: Path) -> bool:
+    """Bounded pure-Python check ensuring a candidate proved core binary is a real static/static-pie ELF64 LE x86-64."""
+    return bool(_inspect_elf64_pure(path).get("static_clean", False))
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _verify_optional_core_sha256(path: Path) -> str | None:
+    """If SCALES_CORE_BIN_SHA256 is set, verify the gate binary digest fail-closed."""
+    expected = os.environ.get("SCALES_CORE_BIN_SHA256", "").strip()
+    if not expected:
+        return None
+    if not _SHA256_HEX_RE.match(expected):
+        return f"invalid SCALES_CORE_BIN_SHA256 digest format (expected 64 hex chars): {expected!r}"
+    try:
+        actual = compute_file_sha256(path)
+    except OSError as exc:
+        return f"failed computing SHA-256 for proved gate binary {path}: {exc}"
+    if actual.lower() != expected.lower():
+        return f"proved gate binary SHA-256 mismatch for {path}: expected {expected.lower()}, got {actual.lower()}"
+    return None
+
+
+def _default_proved_core_candidates() -> tuple[Path, Path]:
+    repo_root = Path(__file__).resolve().parent.parent
+    return (
+        repo_root / "core" / "build" / "scales_cli",
+        repo_root / "core" / "build" / "scales-core-linux-x86_64",
+    )
+
+
+def resolve_proved_core_binary() -> Path | None:
+    """Locate a verified static/static-pie ELF64 0-axiom proved scales_cli binary on Linux."""
+    if not sys.platform.startswith("linux"):
+        return None
+    env_bin = os.environ.get("SCALES_CORE_BIN", "").strip()
+    if env_bin:
+        cand = Path(env_bin)
+        if _is_static_elf64_binary(cand) and os.access(cand, os.X_OK) and _verify_optional_core_sha256(cand) is None:
+            return cand
+        return None
+    for cand in _default_proved_core_candidates():
+        try:
+            if _is_static_elf64_binary(cand) and os.access(cand, os.X_OK) and _verify_optional_core_sha256(cand) is None:
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _validate_gate_binary(core_bin: Path | None) -> tuple[Path | None, str | None]:
+    """Resolve and validate the proved gate binary once. Returns (path, None), (None, None), or (None, error)."""
+    if core_bin is not None:
+        if not _is_static_elf64_binary(core_bin):
+            return None, f"proved gate binary failed static ELF64 / non-symlink validation: {core_bin}"
+        sha_err = _verify_optional_core_sha256(core_bin)
+        if sha_err is not None:
+            return None, sha_err
+        return core_bin, None
+    resolved = resolve_proved_core_binary()
+    if resolved is not None:
+        return resolved, None
+    if not sys.platform.startswith("linux"):
+        return None, None
+    env_sha = os.environ.get("SCALES_CORE_BIN_SHA256", "").strip()
+    if env_sha and not _SHA256_HEX_RE.match(env_sha):
+        return None, f"invalid SCALES_CORE_BIN_SHA256 digest format (expected 64 hex chars): {env_sha!r}"
+    env_bin = os.environ.get("SCALES_CORE_BIN", "").strip()
+    if env_bin:
+        return (
+            None,
+            f"configured SCALES_CORE_BIN failed static ELF64, non-symlink, executable, or SHA-256 validation: {env_bin}",
+        )
+    for cand in _default_proved_core_candidates():
+        if os.path.lexists(str(cand)):
+            if not _is_static_elf64_binary(cand) or not os.access(cand, os.X_OK):
+                return None, f"installed proved core binary failed static ELF64, non-symlink, or executable validation: {cand}"
+            sha_err = _verify_optional_core_sha256(cand)
+            if sha_err is not None:
+                return None, sha_err
+    if env_sha:
+        return None, f"SCALES_CORE_BIN_SHA256 is set ({env_sha.lower()}) but no matching proved core binary was found on Linux"
+    return None, None
+
+
+def _exec_proved_gate(bin_path: Path, wire: str) -> subprocess.CompletedProcess[str]:
+    """Execute the validated static/static-pie scales_cli gate binary with a scrubbed environment."""
+    return subprocess.run(
+        [str(bin_path)],
+        input=wire,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_scrubbed_gate_env(),
+        check=False,
+        timeout=30,
+    )
+
+
+def _parse_kv_line(line: str, prefix: str) -> dict[str, str] | None:
+    stripped = line.strip()
+    if not stripped.startswith(prefix):
+        return None
+    out: dict[str, str] = {}
+    for tok in stripped[len(prefix) :].strip().split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            out[k] = v
+    return out
+
+
+def run_proved_elf64_gate(
+    path: Path,
+    core_bin: Path | None = None,
+    *,
+    max_bytes: int = _MAX_PROVED_GATE_ELF_BYTES,
+) -> dict[str, object] | None:
+    """Delegate ELF64 static/NX/W^X verification to the 0-axiom proved scales_cli ELF when available."""
+    bin_path, bin_err = _validate_gate_binary(core_bin)
+    if bin_err is not None:
+        return {"available": True, "static_clean": False, "error": bin_err}
+    if bin_path is None:
+        return None
+    if _is_symlink_or_junction(path) or not _safe_is_file(path):
+        return {"available": True, "static_clean": False, "error": f"refusing symlink or non-regular ELF target: {path}"}
+    try:
+        with path.open("rb") as fh:
+            raw = fh.read(max_bytes + 1)
+    except OSError as exc:
+        return {"available": True, "static_clean": False, "error": f"failed reading ELF target for proved gate: {exc}"}
+    if len(raw) > max_bytes:
+        return {
+            "available": True,
+            "static_clean": False,
+            "error": f"ELF64 exceeds proved gate max_bytes limit ({max_bytes} bytes)",
+        }
+
+    wire = f"MODE audit-elf64\nFRAME HEX 1\n{raw.hex()}\n"
+    try:
+        proc = _exec_proved_gate(bin_path, wire)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"available": True, "static_clean": False, "error": f"proved ELF64 gate failed to execute: {exc}"}
+
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    parsed = _parse_kv_line(lines[0], "ELF64_AUDIT") if lines else None
+    if parsed is None:
+        return {
+            "available": True,
+            "static_clean": False,
+            "error": f"proved ELF64 gate returned malformed output (rc={proc.returncode})",
+        }
+    clean = proc.returncode == 0 and parsed.get("static_clean") == "1" and "OK" in lines
+    return {
+        "available": True,
+        "static_clean": clean,
+        "fields": parsed,
+        "returncode": proc.returncode,
+    }
+
+
+def run_proved_source_gate(
+    raw_bytes: bytes,
+    *,
+    is_antt: bool = False,
+    core_bin: Path | None = None,
+    max_bytes: int = _MAX_PROVED_GATE_SOURCE_BYTES,
+) -> list[str] | None:
+    """Delegate Trojan-Source/homoglyph/Layer-A checks to the 0-axiom proved scales_cli ELF when available."""
+    bin_path, bin_err = _validate_gate_binary(core_bin)
+    if bin_err is not None:
+        return ["PROVED_GATE_INVALID_BINARY"]
+    if bin_path is None:
+        return None
+    if len(raw_bytes) > max_bytes:
+        return ["PROVED_GATE_SIZE_LIMIT_EXCEEDED"]
+
+    mode = "audit-source antt" if is_antt else "audit-source"
+    wire = f"MODE {mode}\nFRAME HEX 1\n{raw_bytes.hex()}\n"
+    try:
+        proc = _exec_proved_gate(bin_path, wire)
+    except (OSError, subprocess.TimeoutExpired):
+        return ["PROVED_GATE_EXEC_ERROR"]
+
+    findings: list[str] = []
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    for ln in lines:
+        if ln.startswith("FINDING "):
+            findings.append(ln[len("FINDING ") :].strip())
+    if proc.returncode == 0 and "OK" in lines and not findings:
+        return []
+    if findings:
+        return findings
+    return ["PROVED_GATE_MALFORMED_OUTPUT"]
 
 
 def audit_elf64_binary(path: Path) -> dict[str, object]:
@@ -84,171 +507,46 @@ def audit_elf64_binary(path: Path) -> dict[str, object]:
             "static_clean": False,
             "errors": [f"{APP_NAME}: ELF binary not found: {path}"],
         }
-    file_size = path.stat().st_size
     sha = compute_file_sha256(path)
-    errors: list[str] = []
-    with path.open("rb") as fh:
-        ehdr = fh.read(64)
-        if len(ehdr) < 64 or ehdr[:4] != b"\x7fELF":
-            return {
-                "path": path.name,
-                "sha256": sha,
-                "size_bytes": file_size,
-                "is_elf64": False,
-                "static_clean": False,
-                "errors": ["not an ELF binary"],
-            }
-        ei_class = ehdr[4]
-        ei_data = ehdr[5]
-        if ei_class != 2 or ei_data != 1:
-            return {
-                "path": path.name,
-                "sha256": sha,
-                "size_bytes": file_size,
-                "is_elf64": False,
-                "static_clean": False,
-                "errors": [f"unsupported ELF format (class={ei_class}, endian={ei_data}; expected ELF64 LE)"],
-            }
+    inspected = _inspect_elf64_pure(path)
+    errors = list(inspected.get("errors", []))
+    if not inspected.get("is_elf64", False) or "gnu_stack_present" not in inspected:
+        out: dict[str, object] = {
+            "path": path.name,
+            "sha256": sha,
+            "size_bytes": inspected.get("size_bytes", 0),
+            "is_elf64": bool(inspected.get("is_elf64", False)),
+            "static_clean": False,
+            "errors": errors,
+        }
+        if "e_type" in inspected:
+            out["e_type"] = inspected["e_type"]
+        if "e_machine" in inspected:
+            out["e_machine"] = inspected["e_machine"]
+        return out
 
-        e_type, e_machine = struct.unpack_from("<HH", ehdr, 16)
-        e_phoff = struct.unpack_from("<Q", ehdr, 32)[0]
-        e_phentsize = struct.unpack_from("<H", ehdr, 54)[0]
-        e_phnum = struct.unpack_from("<H", ehdr, 56)[0]
-        if e_type not in (ET_EXEC, ET_DYN):
-            errors.append(f"unexpected ELF e_type={e_type} (expected ET_EXEC=2 or ET_DYN=3)")
-        if e_machine != EM_X86_64:
-            errors.append(f"unexpected ELF e_machine={e_machine} (expected EM_X86_64=62)")
-        ph_table_bytes = e_phentsize * e_phnum
-        if (
-            e_phnum == 0
-            or e_phentsize < 56
-            or ph_table_bytes > _MAX_ELF_PHDR_BYTES
-            or e_phoff + ph_table_bytes > file_size
-        ):
-            return {
-                "path": path.name,
-                "sha256": sha,
-                "size_bytes": file_size,
-                "is_elf64": True,
-                "e_type": e_type,
-                "e_machine": e_machine,
-                "static_clean": False,
-                "errors": [*errors, "missing, truncated, or malformed ELF64 program header table"],
-            }
-
-        fh.seek(e_phoff)
-        ph_buf = fh.read(ph_table_bytes)
-        if len(ph_buf) < ph_table_bytes:
-            return {
-                "path": path.name,
-                "sha256": sha,
-                "size_bytes": file_size,
-                "is_elf64": True,
-                "e_type": e_type,
-                "e_machine": e_machine,
-                "static_clean": False,
-                "errors": [*errors, "truncated ELF64 program header table read"],
-            }
-
-        pt_interp: str | None = None
-        dt_needed: list[str] = []
-        wx_segments = 0
-        gnu_stack_present = False
-        nx_stack = True
-        load_segments: list[tuple[int, int, int, int]] = []  # (vaddr, offset, filesz, flags)
-        dynamic_spans: list[tuple[int, int]] = []
-
-        for i in range(e_phnum):
-            off = i * e_phentsize
-            p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, _p_memsz, _p_align = struct.unpack_from(
-                "<IIQQQQQQ", ph_buf, off
-            )
-            if p_type == PT_LOAD:
-                load_segments.append((p_vaddr, p_offset, p_filesz, p_flags))
-                if (p_flags & PF_W) and (p_flags & PF_X):
-                    wx_segments += 1
-            elif p_type == PT_INTERP:
-                if p_offset + p_filesz <= file_size:
-                    fh.seek(p_offset)
-                    raw_interp = fh.read(min(p_filesz, _MAX_ELF_INTERP_BYTES)).split(b"\x00", 1)[0]
-                    pt_interp = raw_interp.decode("utf-8", errors="replace")
-                else:
-                    pt_interp = "<truncated>"
-            elif p_type == PT_DYNAMIC:
-                dynamic_spans.append((p_offset, p_filesz))
-            elif p_type == PT_GNU_STACK:
-                gnu_stack_present = True
-                if (p_flags & PF_X) != 0:
-                    nx_stack = False
-
-        if not gnu_stack_present:
-            nx_stack = False
-
-        def _vaddr_to_file_offset(vaddr: int) -> int | None:
-            for lv, lo, lfsz, _ in load_segments:
-                if lv <= vaddr < lv + lfsz:
-                    return lo + (vaddr - lv)
-            return None
-
-        for dyn_off, dyn_sz in dynamic_spans:
-            if dyn_off + dyn_sz > file_size or dyn_sz > _MAX_ELF_DYN_BYTES:
-                errors.append(
-                    f"truncated or oversized PT_DYNAMIC segment (offset={dyn_off}, size={dyn_sz}, file_size={file_size})"
-                )
-                continue
-            fh.seek(dyn_off)
-            dyn_buf = fh.read(dyn_sz)
-            needed_offsets: list[int] = []
-            strtab_vaddr: int | None = None
-            strtab_sz: int | None = None
-            pos = 0
-            while pos + 16 <= len(dyn_buf):
-                d_tag, d_val = struct.unpack_from("<qQ", dyn_buf, pos)
-                pos += 16
-                if d_tag == DT_NULL:
-                    break
-                if d_tag == DT_NEEDED:
-                    needed_offsets.append(int(d_val))
-                elif d_tag == DT_STRTAB:
-                    strtab_vaddr = int(d_val)
-                elif d_tag == DT_STRSZ:
-                    strtab_sz = int(d_val)
-            str_file_off = _vaddr_to_file_offset(strtab_vaddr) if strtab_vaddr is not None else None
-            for n_off in needed_offsets:
-                if str_file_off is not None and str_file_off + n_off < file_size:
-                    end_bound = min(file_size, str_file_off + strtab_sz) if strtab_sz else file_size
-                    read_len = min(max(0, end_bound - (str_file_off + n_off)), _MAX_ELF_NEEDED_NAME_BYTES)
-                    fh.seek(str_file_off + n_off)
-                    raw_lib = fh.read(read_len).split(b"\x00", 1)[0]
-                    dt_needed.append(raw_lib.decode("utf-8", errors="replace"))
-                else:
-                    dt_needed.append(f"<strtab+0x{n_off:x}>")
-
-    if not load_segments:
-        errors.append("ELF64 has zero PT_LOAD segments")
-    if pt_interp is not None:
-        errors.append(f"dynamic loader PT_INTERP present: {pt_interp}")
-    if dt_needed:
-        errors.append(f"dynamic shared libraries DT_NEEDED present: {dt_needed}")
-    if not gnu_stack_present:
-        errors.append("missing PT_GNU_STACK segment (stack NX not explicitly enforced)")
-    elif not nx_stack:
-        errors.append("executable PT_GNU_STACK detected (NX violated)")
-    if wx_segments > 0:
-        errors.append(f"{wx_segments} writable+executable (W^X violation) PT_LOAD segment(s)")
+    proved_gate = run_proved_elf64_gate(path)
+    proved_elf64_checked = False
+    if proved_gate is not None:
+        proved_elf64_checked = True
+        if not proved_gate.get("static_clean", False):
+            err_msg = str(proved_gate.get("error") or "proved 0-axiom scales_cli ELF64 gate rejected binary")
+            if err_msg not in errors:
+                errors.append(err_msg)
 
     return {
         "path": path.name,
         "sha256": sha,
-        "size_bytes": file_size,
+        "size_bytes": inspected["size_bytes"],
         "is_elf64": True,
-        "e_type": e_type,
-        "e_machine": e_machine,
-        "pt_interp": pt_interp,
-        "dt_needed": dt_needed,
-        "gnu_stack_present": gnu_stack_present,
-        "nx_stack": nx_stack,
-        "wx_segments": wx_segments,
+        "e_type": inspected["e_type"],
+        "e_machine": inspected["e_machine"],
+        "pt_interp": inspected["pt_interp"],
+        "dt_needed": inspected["dt_needed"],
+        "gnu_stack_present": inspected["gnu_stack_present"],
+        "nx_stack": inspected["nx_stack"],
+        "wx_segments": inspected["wx_segments"],
+        "proved_elf64_gate": proved_elf64_checked,
         "static_clean": (len(errors) == 0),
         "errors": errors,
     }

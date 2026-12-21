@@ -1,0 +1,18 @@
+[package]
+name = "scales_fs"
+version = "0.4.0"
+kind = "lib"
+root = "src/lib.rt"
+target = "x86_64-linux"
+
+[dependencies]
+scales_core = { path = "../../core" }
+scales_sha256 = { path = "../sha256" }
+scales_manifest = { path = "../manifest" }
+
+[verification]
+proved = true
+require_e2e_proof = true
+allowed_axioms = []
+allow_unproved = []
+purge_stale_cache = true

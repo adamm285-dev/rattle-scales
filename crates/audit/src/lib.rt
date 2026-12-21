@@ -1,0 +1,669 @@
+#![targets("x86_64-linux")]
+
+// Pure Zero-FFI #[total] 0-axiom deterministic security gates for Scales:
+//   1. ELF64 static / NX / W^X linkage auditor (`audit_elf64_bytes`)
+//   2. Strict ASCII/anti-forgery `.verdict.axioms` gate (`audit_verdict_axioms_lines`)
+//   3. Trojan-Source bidi, homoglyph, and token-aware Layer-A static scanner (`audit_source_bytes`)
+
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+const EM_X86_64: u16 = 62;
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_GNU_STACK: u32 = 1685382481; // 0x6474e551
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_AUXILIARY: u64 = 2147483645; // 0x7ffffffd
+const DT_FILTER: u64 = 2147483647; // 0x7fffffff
+const DT_AUDIT: u64 = 1879047932; // 0x6ffffefc
+const DT_DEPAUDIT: u64 = 1879047931; // 0x6ffffefb
+const ELF64_PHENTSIZE: usize = 56;
+const MAX_ELF_PHNUM: usize = 4096;
+const MAX_ELF_DYN_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Copy, Clone, Drop)]
+pub struct Elf64Audit {
+    pub is_elf64: bool,
+    pub type_machine_ok: bool,
+    pub phdr_ok: bool,
+    pub load_count: u64,
+    pub has_interp: bool,
+    pub dt_needed_count: u64,
+    pub dynamic_malformed: bool,
+    pub gnu_stack_present: bool,
+    pub nx_stack: bool,
+    pub wx_segments: u64,
+    pub static_clean: bool,
+}
+
+#[total]
+fn empty_elf64_audit(is_elf64: bool) -> Elf64Audit
+    ensures { result.static_clean ≡ false }
+{
+    Elf64Audit {
+        is_elf64,
+        type_machine_ok: false,
+        phdr_ok: false,
+        load_count: 0,
+        has_interp: false,
+        dt_needed_count: 0,
+        dynamic_malformed: false,
+        gnu_stack_present: false,
+        nx_stack: false,
+        wx_segments: 0,
+        static_clean: false,
+    }
+}
+
+#[total]
+fn read_u16_le(data: &[u8], off: usize) -> u16
+    requires { (off ≤ length data.now) × (2 ≤ length data.now - off) }
+{
+    let b0 = data[off] as u16;
+    let b1 = data[off + 1] as u16;
+    b0 | (b1 << 8)
+}
+
+#[total]
+fn read_u32_le(data: &[u8], off: usize) -> u32
+    requires { (off ≤ length data.now) × (4 ≤ length data.now - off) }
+{
+    let b0 = data[off] as u32;
+    let b1 = data[off + 1] as u32;
+    let b2 = data[off + 2] as u32;
+    let b3 = data[off + 3] as u32;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+#[total]
+fn read_u64_le(data: &[u8], off: usize) -> u64
+    requires { (off ≤ length data.now) × (8 ≤ length data.now - off) }
+{
+    let lo = read_u32_le(data, off) as u64;
+    let hi = read_u32_le(data, off + 4) as u64;
+    lo | (hi << 32)
+}
+
+#[total]
+fn is_dynamic_loader_tag(d_tag: u64) -> bool {
+    d_tag == DT_NEEDED
+        || d_tag == DT_AUXILIARY
+        || d_tag == DT_FILTER
+        || d_tag == DT_AUDIT
+        || d_tag == DT_DEPAUDIT
+}
+
+#[total]
+fn count_dt_needed(data: &[u8], dyn_off: usize, dyn_sz: usize) -> u64
+    requires { (dyn_off ≤ length data.now) × (dyn_sz ≤ length data.now - dyn_off) × (dyn_sz ≤ 4194304) }
+    ensures { result ≤ 262144 }
+{
+    let mut needed: u64 = 0;
+    let mut pos: usize = 0;
+    while dyn_sz >= 16 && pos <= dyn_sz - 16 {
+        let d_tag = read_u64_le(data, dyn_off + pos);
+        pos += 16;
+        if d_tag == DT_NULL {
+            break;
+        }
+        if is_dynamic_loader_tag(d_tag) && needed < 262144 {
+            needed += 1;
+        }
+    }
+    needed
+}
+
+#[total]
+pub fn audit_elf64_bytes(data: &[u8]) -> Elf64Audit
+    ensures {
+        result.static_clean ≡ true →
+            (result.is_elf64 ≡ true)
+                × (result.type_machine_ok ≡ true)
+                × (result.phdr_ok ≡ true)
+                × (0 < result.load_count)
+                × (result.has_interp ≡ false)
+                × (result.dt_needed_count ≡ 0)
+                × (result.dynamic_malformed ≡ false)
+                × (result.gnu_stack_present ≡ true)
+                × (result.nx_stack ≡ true)
+                × (result.wx_segments ≡ 0)
+    }
+{
+    let n = data.len();
+    if n < 64 {
+        return empty_elf64_audit(false);
+    }
+    if data[0] != 127 || data[1] != 69 || data[2] != 76 || data[3] != 70 {
+        return empty_elf64_audit(false);
+    }
+    if data[4] != 2 || data[5] != 1 {
+        return empty_elf64_audit(false);
+    }
+
+    let e_type = read_u16_le(data, 16);
+    let e_machine = read_u16_le(data, 18);
+    let type_machine_ok = (e_type == ET_EXEC || e_type == ET_DYN) && e_machine == EM_X86_64;
+
+    let e_phoff_u64 = read_u64_le(data, 32);
+    let e_phentsize = read_u16_le(data, 54) as usize;
+    let e_phnum = read_u16_le(data, 56) as usize;
+
+    if e_phnum == 0
+        || e_phnum > MAX_ELF_PHNUM
+        || e_phentsize != ELF64_PHENTSIZE
+        || e_phoff_u64 > (n as u64)
+    {
+        return Elf64Audit {
+            is_elf64: true,
+            type_machine_ok,
+            phdr_ok: false,
+            load_count: 0,
+            has_interp: false,
+            dt_needed_count: 0,
+            dynamic_malformed: false,
+            gnu_stack_present: false,
+            nx_stack: false,
+            wx_segments: 0,
+            static_clean: false,
+        };
+    }
+
+    let e_phoff = e_phoff_u64 as usize;
+    let ph_table_bytes = e_phentsize * e_phnum;
+    if ph_table_bytes > n - e_phoff {
+        return Elf64Audit {
+            is_elf64: true,
+            type_machine_ok,
+            phdr_ok: false,
+            load_count: 0,
+            has_interp: false,
+            dt_needed_count: 0,
+            dynamic_malformed: false,
+            gnu_stack_present: false,
+            nx_stack: false,
+            wx_segments: 0,
+            static_clean: false,
+        };
+    }
+
+    let mut load_count: u64 = 0;
+    let mut load_oob = false;
+    let mut has_interp = false;
+    let mut dt_needed_count: u64 = 0;
+    let mut dynamic_malformed = false;
+    let mut gnu_stack_present = false;
+    let mut nx_stack = true;
+    let mut wx_segments: u64 = 0;
+
+    let mut i: usize = 0;
+    while i < e_phnum {
+        let off = e_phoff + i * e_phentsize;
+        let p_type = read_u32_le(data, off);
+        let p_flags = read_u32_le(data, off + 4);
+        let p_offset_u64 = read_u64_le(data, off + 8);
+        let p_filesz_u64 = read_u64_le(data, off + 32);
+
+        if p_type == PT_LOAD {
+            if p_offset_u64 > (n as u64) || p_filesz_u64 > ((n as u64) - p_offset_u64) {
+                load_oob = true;
+            }
+            if load_count < 1000000 {
+                load_count += 1;
+            }
+            if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 && wx_segments < 1000000 {
+                wx_segments += 1;
+            }
+        } else if p_type == PT_INTERP {
+            has_interp = true;
+        } else if p_type == PT_DYNAMIC {
+            if p_filesz_u64 < 16
+                || (p_filesz_u64 % 16) != 0
+                || p_offset_u64 > (n as u64)
+                || p_filesz_u64 > (MAX_ELF_DYN_BYTES as u64)
+                || p_filesz_u64 > ((n as u64) - p_offset_u64)
+            {
+                dynamic_malformed = true;
+            } else {
+                let found = count_dt_needed(data, p_offset_u64 as usize, p_filesz_u64 as usize);
+                if dt_needed_count <= 1000000000 {
+                    dt_needed_count += found;
+                }
+            }
+        } else if p_type == PT_GNU_STACK {
+            gnu_stack_present = true;
+            if (p_flags & PF_X) != 0 {
+                nx_stack = false;
+            }
+        }
+        i += 1;
+    }
+
+    if !gnu_stack_present {
+        nx_stack = false;
+    }
+
+    let phdr_ok = !load_oob;
+    let static_clean = type_machine_ok
+        && phdr_ok
+        && load_count > 0
+        && !has_interp
+        && dt_needed_count == 0
+        && !dynamic_malformed
+        && gnu_stack_present
+        && nx_stack
+        && wx_segments == 0;
+
+    Elf64Audit {
+        is_elf64: true,
+        type_machine_ok,
+        phdr_ok,
+        load_count,
+        has_interp,
+        dt_needed_count,
+        dynamic_malformed,
+        gnu_stack_present,
+        nx_stack,
+        wx_segments,
+        static_clean,
+    }
+}
+
+#[total]
+pub fn format_elf64_audit_line(a: &Elf64Audit) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    scales_core::push_bytes(&mut out, b"ELF64_AUDIT is_elf64=");
+    scales_core::push_bytes(&mut out, if a.is_elf64 { b"1" } else { b"0" });
+    scales_core::push_bytes(&mut out, b" static_clean=");
+    scales_core::push_bytes(&mut out, if a.static_clean { b"1" } else { b"0" });
+    scales_core::push_bytes(&mut out, b" load_count=");
+    let lc = scales_manifest::format_u64_decimal(a.load_count);
+    scales_core::push_bytes(&mut out, &lc);
+    scales_core::push_bytes(&mut out, b" has_interp=");
+    scales_core::push_bytes(&mut out, if a.has_interp { b"1" } else { b"0" });
+    scales_core::push_bytes(&mut out, b" dt_needed=");
+    let dn = scales_manifest::format_u64_decimal(a.dt_needed_count);
+    scales_core::push_bytes(&mut out, &dn);
+    scales_core::push_bytes(&mut out, b" dynamic_malformed=");
+    scales_core::push_bytes(&mut out, if a.dynamic_malformed { b"1" } else { b"0" });
+    scales_core::push_bytes(&mut out, b" gnu_stack=");
+    scales_core::push_bytes(&mut out, if a.gnu_stack_present { b"1" } else { b"0" });
+    scales_core::push_bytes(&mut out, b" nx_stack=");
+    scales_core::push_bytes(&mut out, if a.nx_stack { b"1" } else { b"0" });
+    scales_core::push_bytes(&mut out, b" wx_segments=");
+    let wx = scales_manifest::format_u64_decimal(a.wx_segments);
+    scales_core::push_bytes(&mut out, &wx);
+    out.push(10);
+    out
+}
+
+#[total]
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        return Some(b - 48);
+    }
+    if b >= 97 && b <= 102 {
+        return Some(b - 97 + 10);
+    }
+    if b >= 65 && b <= 70 {
+        return Some(b - 65 + 10);
+    }
+    None
+}
+
+#[total]
+pub fn hex_decode_bytes(hex: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let n = hex.len();
+    if (n % 2) != 0 {
+        return Err(scales_manifest::make_err(b"ERR MalformedHex: odd hex length\n"));
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i + 1 < n {
+        let hi = match hex_nibble(hex[i]) {
+            Some(v) => v,
+            None => return Err(scales_manifest::make_err(b"ERR MalformedHex: invalid hex digit\n")),
+        };
+        let lo = match hex_nibble(hex[i + 1]) {
+            Some(v) => v,
+            None => return Err(scales_manifest::make_err(b"ERR MalformedHex: invalid hex digit\n")),
+        };
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
+}
+
+#[total]
+pub fn line_is_strict_ascii_printable(line: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < line.len() {
+        let b = line[i];
+        let ok = (b >= 32 && b <= 126) || b == 9;
+        if !ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn audit_verdict_axioms_lines(
+    axiom_lines: &[Vec<u8>],
+    allowed_axioms: &[Vec<u8>],
+) -> Result<(), Vec<u8>> {
+    let mut verdict: Vec<Vec<u8>> = Vec::new();
+    let mut i: usize = 0;
+    while i < axiom_lines.len() {
+        if !line_is_strict_ascii_printable(&axiom_lines[i]) {
+            return Err(scales_manifest::make_err(
+                b"ERR AxiomForgery: non-ASCII or control byte in .verdict.axioms\n",
+            ));
+        }
+        let trimmed = scales_manifest::trim_ascii(&axiom_lines[i]);
+        if trimmed.len() > 0 {
+            verdict.push(trimmed);
+        }
+        i += 1;
+    }
+    if let Err(_) = scales_core::check_verdict_axioms(&verdict, allowed_axioms) {
+        return Err(scales_manifest::make_err(b"ERR VerdictAxiomDisallowed\n"));
+    }
+    Ok(())
+}
+
+// Detect NUL, VT/FF, U+0085, U+00A0, U+00AD, U+034F, U+061C, Unicode Trojan-Source bidi overrides/isolates,
+// U+200B..U+200F, U+2028..U+202E, U+2060..U+2069, U+3164 (Hangul filler), U+FE00..U+FE0F (variation selectors),
+// U+E0000..U+E007F (Unicode tags), and BOM U+FEFF (mid-file or leading in .antt).
+#[total]
+pub fn has_trojan_bidi_or_invisible(data: &[u8], is_antt: bool) -> bool {
+    let n = data.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = data[i];
+        if b == 0 || b == 11 || b == 12 {
+            return true;
+        }
+        // U+0085 (NEL): C2 85; U+00A0 (NBSP): C2 A0; U+00AD (SHY): C2 AD
+        if b == 194 && i + 1 < n && (data[i + 1] == 133 || data[i + 1] == 160 || data[i + 1] == 173) {
+            return true;
+        }
+        // U+034F (Combining Grapheme Joiner): CD 8F
+        if b == 205 && i + 1 < n && data[i + 1] == 143 {
+            return true;
+        }
+        // U+061C (Arabic Letter Mark): D8 9C
+        if b == 216 && i + 1 < n && data[i + 1] == 156 {
+            return true;
+        }
+        // U+200B..U+200F (E2 80 8B..8F) and U+2028..U+202E (E2 80 A8..AE)
+        if b == 226 && i + 2 < n && data[i + 1] == 128 {
+            let b2 = data[i + 2];
+            if (b2 >= 139 && b2 <= 143) || (b2 >= 168 && b2 <= 174) {
+                return true;
+            }
+        }
+        // U+2060..U+2064 (WJ/invisible math) and U+2066..U+2069 (LRI/RLI/FSI/PDI): E2 81 A0..A9
+        if b == 226 && i + 2 < n && data[i + 1] == 129 {
+            let b2 = data[i + 2];
+            if (b2 >= 160 && b2 <= 164) || (b2 >= 166 && b2 <= 169) {
+                return true;
+            }
+        }
+        // U+3164 (Hangul Filler): E3 85 A4
+        if b == 227 && i + 2 < n && data[i + 1] == 133 && data[i + 2] == 164 {
+            return true;
+        }
+        // U+FE00..U+FE0F (Variation Selectors 1..16): EF B8 80..8F
+        if b == 239 && i + 2 < n && data[i + 1] == 184 && data[i + 2] >= 128 && data[i + 2] <= 143 {
+            return true;
+        }
+        // UTF-8 BOM / ZWNBSP U+FEFF: EF BB BF (always mid-file, and at byte 0 in .antt)
+        if (i > 0 || is_antt) && b == 239 && i + 2 < n && data[i + 1] == 187 && data[i + 2] == 191 {
+            return true;
+        }
+        // U+E0000..U+E007F (Unicode Tags): F3 A0 80..81 80..BF
+        if b == 243 && i + 3 < n && data[i + 1] == 160 && (data[i + 2] == 128 || data[i + 2] == 129)
+            && data[i + 3] >= 128 && data[i + 3] <= 191
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn has_raw_cr(data: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < data.len() {
+        if data[i] == 13 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Detect Cyrillic U+0400..U+04FF (D0 80..D3 BF) or confusable Greek lookalikes
+// (ΑΒΕΖΗΙΚΜΝΟΡΤΥΧ = CE 91..A7, lowercase omicron ο = CE BF, accented ό = CF 8C).
+#[total]
+pub fn has_cyrillic_or_greek_confusable(line: &[u8]) -> bool {
+    let n = line.len();
+    let mut i: usize = 0;
+    while i + 1 < n {
+        let b0 = line[i];
+        let b1 = line[i + 1];
+        if b0 >= 208 && b0 <= 211 && b1 >= 128 && b1 <= 191 {
+            return true;
+        }
+        if b0 == 206 {
+            if b1 == 145 || b1 == 146 || b1 == 149 || b1 == 150 || b1 == 151
+                || b1 == 153 || b1 == 154 || b1 == 156 || b1 == 157 || b1 == 159
+                || b1 == 161 || b1 == 164 || b1 == 165 || b1 == 167 || b1 == 191
+            {
+                return true;
+            }
+        }
+        if b0 == 207 && b1 == 140 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    let hn = haystack.len();
+    let nn = needle.len();
+    if nn == 0 {
+        return true;
+    }
+    if hn < nn {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i <= hn - nn {
+        if scales_manifest::match_at(haystack, i, needle) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn has_standalone_qmark(line: &[u8]) -> bool {
+    let n = line.len();
+    let mut i: usize = 0;
+    while i < n {
+        if line[i] == 63 {
+            let left_ok = i == 0 || !scales_core::is_ident_char(line[i - 1]);
+            let right_ok = i + 1 >= n || !scales_core::is_ident_char(line[i + 1]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn has_word_followed_by(buf: &[u8], word: &[u8], follow: &[u8]) -> bool {
+    let n = buf.len();
+    let wl = word.len();
+    let fl = follow.len();
+    if wl == 0 || wl > n || fl > n - wl {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i <= n - wl - fl {
+        let left_ok = i == 0 || !scales_core::is_ident_char(buf[i - 1]);
+        if left_ok && scales_manifest::match_at(buf, i, word) && scales_manifest::match_at(buf, i + wl, follow) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+// Match HashMap::new(, HashSet::new(, HashMap::<...>::new(, HashSet::<...>::new( on compact stream.
+#[total]
+fn has_fixed_seed_hash_new(compact: &[u8]) -> bool {
+    let n = compact.len();
+    let mut i: usize = 0;
+    while i < n {
+        let left_ok = i == 0 || !scales_core::is_ident_char(compact[i - 1]);
+        if left_ok
+            && (scales_manifest::match_at(compact, i, b"HashMap::")
+                || scales_manifest::match_at(compact, i, b"HashSet::"))
+        {
+            let mut p = i + 9;
+            if p < n && compact[p] == 60 {
+                let mut depth: usize = 1;
+                p += 1;
+                while p < n && depth > 0 {
+                    if compact[p] == 60 {
+                        if depth < 1000 {
+                            depth += 1;
+                        }
+                    } else if compact[p] == 62 {
+                        depth -= 1;
+                    }
+                    p += 1;
+                }
+                if scales_manifest::match_at(compact, p, b"::") {
+                    p += 2;
+                }
+            }
+            if scales_manifest::match_at(compact, p, b"new(") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn push_unique_finding(findings: &mut Vec<Vec<u8>>, tag: &[u8]) {
+    if !scales_manifest::bytes_in_vec_list(findings, tag) {
+        findings.push(scales_manifest::make_err(tag));
+    }
+}
+
+#[total]
+pub fn audit_source_bytes(data: &[u8], is_antt: bool) -> Vec<Vec<u8>> {
+    let mut findings: Vec<Vec<u8>> = Vec::new();
+
+    if has_trojan_bidi_or_invisible(data, is_antt) {
+        push_unique_finding(&mut findings, b"TROJAN_BIDI");
+    }
+    if is_antt && has_raw_cr(data) {
+        push_unique_finding(&mut findings, b"CR_IN_ANTT");
+    }
+
+    let lines = scales_manifest::split_lines(data);
+    let mut clean_st = scales_manifest::new_lex_state();
+    let mut quote_st = scales_manifest::new_lex_state();
+
+    let mut joined_clean: Vec<u8> = Vec::new();
+    let mut joined_keep_quotes: Vec<u8> = Vec::new();
+
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let clean = if is_antt {
+            scales_manifest::strip_antt_comments_line(&lines[i], &mut clean_st)
+        } else {
+            scales_manifest::strip_rt_line(&lines[i], &mut clean_st, false)
+        };
+        let keep_quotes = if is_antt {
+            Vec::new()
+        } else {
+            scales_manifest::strip_rt_line(&lines[i], &mut quote_st, true)
+        };
+
+        if scales_core::line_has_vacuous_spec(&clean) {
+            push_unique_finding(&mut findings, b"VACUOUS_SPEC");
+        }
+        if scales_core::line_has_pattern_shadowing(&clean) {
+            push_unique_finding(&mut findings, b"PATTERN_SHADOW");
+        }
+        if has_cyrillic_or_greek_confusable(&clean) {
+            push_unique_finding(&mut findings, b"MIXED_SCRIPT_HOMOGLYPH");
+        }
+        if is_antt && has_standalone_qmark(&clean) {
+            push_unique_finding(&mut findings, b"PROOF_HOLE_PRESENT");
+        }
+
+        scales_core::push_bytes(&mut joined_clean, &clean);
+        joined_clean.push(10);
+        if !is_antt {
+            scales_core::push_bytes(&mut joined_keep_quotes, &keep_quotes);
+            joined_keep_quotes.push(10);
+        }
+        i += 1;
+    }
+
+    let clean_stream = if is_antt {
+        joined_clean
+    } else {
+        scales_manifest::strip_antt_block_comments_bytes(&joined_clean)
+    };
+    let compact_clean = scales_manifest::build_compact_stream(&clean_stream);
+    if scales_manifest::has_vacuous_clause_stream(&compact_clean, is_antt)
+        || (is_antt && scales_manifest::has_antt_vacuous_eq(&clean_stream))
+    {
+        push_unique_finding(&mut findings, b"VACUOUS_SPEC");
+    }
+
+    if !is_antt {
+        if scales_manifest::has_rt_clause_inline_dash(&clean_stream) {
+            push_unique_finding(&mut findings, b"INLINE_CLAUSE_TRUNCATION");
+        }
+        let compact_quotes = scales_manifest::build_compact_stream(&joined_keep_quotes);
+        if has_word_followed_by(&compact_clean, b"unsafe", b"{")
+            || has_word_followed_by(&compact_clean, b"unsafe", b" fn")
+            || has_word_followed_by(&compact_clean, b"extern", b"{")
+            || has_word_followed_by(&compact_quotes, b"extern", b"\"")
+        {
+            push_unique_finding(&mut findings, b"UNSAFE_OR_EXTERN");
+        }
+        if has_fixed_seed_hash_new(&compact_clean) {
+            push_unique_finding(&mut findings, b"HASHMAP_FIXED_SEED");
+        }
+        if contains_subslice(&compact_clean, b"forbid(unsafe_code)") {
+            push_unique_finding(&mut findings, b"FORBID_UNSAFE_STRIPPED");
+        }
+        if has_word_followed_by(&compact_clean, b"out_of_memory", b"(") {
+            push_unique_finding(&mut findings, b"OOM_ESCAPE");
+        }
+    }
+
+    findings
+}

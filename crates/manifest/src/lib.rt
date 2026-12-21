@@ -1,0 +1,1990 @@
+#![targets("x86_64-linux")]
+
+// Pure Zero-FFI #[total] shared TOML manifest, lockfile, spec-lint, and
+// contract-hash library for Scales (shared by scales_cli and scales_native).
+// Every function is proved terminating, bounds-safe, and overflow-free with 0 axioms.
+
+#[total]
+pub fn make_err(msg: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    scales_core::push_bytes(&mut out, msg);
+    out
+}
+
+#[total]
+pub fn split_lines(data: &[u8]) -> Vec<Vec<u8>> {
+    let mut lines: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < data.len() {
+        if data[i] == 10 {
+            if cur.len() > 0 && cur[cur.len() - 1] == 13 {
+                let _ = cur.pop();
+            }
+            lines.push(cur);
+            cur = Vec::new();
+        } else {
+            cur.push(data[i]);
+        }
+        i += 1;
+    }
+    if cur.len() > 0 {
+        if cur[cur.len() - 1] == 13 {
+            let _ = cur.pop();
+        }
+        lines.push(cur);
+    }
+    lines
+}
+
+#[total]
+pub fn trim_ascii(line: &[u8]) -> Vec<u8> {
+    let n = line.len();
+    let mut lo: usize = 0;
+    while lo < n && scales_core::is_ascii_ws(line[lo]) {
+        lo += 1;
+    }
+    let mut hi: usize = n;
+    while hi > lo && scales_core::is_ascii_ws(line[hi - 1]) {
+        hi -= 1;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = lo;
+    while i < hi {
+        out.push(line[i]);
+        i += 1;
+    }
+    out
+}
+
+#[total]
+pub fn strip_toml_comment(line: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    let mut i: usize = 0;
+    while i < line.len() {
+        let b = line[i];
+        if in_dq {
+            out.push(b);
+            if esc {
+                esc = false;
+            } else if b == 92 {
+                esc = true;
+            } else if b == 34 {
+                in_dq = false;
+            }
+        } else if in_sq {
+            out.push(b);
+            if b == 39 {
+                in_sq = false;
+            }
+        } else {
+            if b == 35 {
+                break;
+            }
+            if b == 34 {
+                in_dq = true;
+            } else if b == 39 {
+                in_sq = true;
+            }
+            out.push(b);
+        }
+        i += 1;
+    }
+    trim_ascii(&out)
+}
+
+#[total]
+pub fn has_triple_quote(line: &[u8]) -> bool {
+    let n = line.len();
+    if n < 3 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i <= n - 3 {
+        if (line[i] == 34 && line[i + 1] == 34 && line[i + 2] == 34)
+            || (line[i] == 39 && line[i + 1] == 39 && line[i + 2] == 39)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn is_skip_dir_name(name: &[u8]) -> bool {
+    scales_core::bytes_eq(name, b".git")
+        || scales_core::bytes_eq(name, b"target")
+        || scales_core::bytes_eq(name, b"build")
+        || scales_core::bytes_eq(name, b".scales_cache")
+        || scales_core::bytes_eq(name, b"node_modules")
+        || scales_core::bytes_eq(name, b"__pycache__")
+        || scales_core::bytes_eq(name, b".venv")
+        || scales_core::bytes_eq(name, b"venv")
+        || starts_with(name, b"bazel-")
+}
+
+#[total]
+pub fn path_starts_with_skip_dir(rel: &[u8]) -> bool {
+    let n = rel.len();
+    if n == 0 {
+        return true;
+    }
+    let mut seg_start: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        if rel[i] == 47 {
+            if i <= seg_start {
+                return true;
+            }
+            let seg = rel.split_at(i).0.split_at(seg_start).1;
+            if scales_core::bytes_eq(seg, b".") {
+                if seg_start > 0 {
+                    return true;
+                }
+            } else if is_skip_dir_name(seg) {
+                return true;
+            }
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    if seg_start >= n {
+        return true;
+    }
+    let last_seg = rel.split_at(seg_start).1;
+    if scales_core::bytes_eq(last_seg, b".") {
+        return true;
+    }
+    is_skip_dir_name(last_seg)
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct LexState {
+    pub block_depth: usize,
+    pub in_raw_str: bool,
+    pub raw_hashes: usize,
+    pub in_dq: bool,
+    pub esc: bool,
+}
+
+#[total]
+pub fn new_lex_state() -> LexState {
+    LexState {
+        block_depth: 0,
+        in_raw_str: false,
+        raw_hashes: 0,
+        in_dq: false,
+        esc: false,
+    }
+}
+
+#[total]
+fn matches_n_hashes(line: &[u8], start: usize, hashes: usize) -> bool {
+    let n = line.len();
+    if start > n || hashes > n - start {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < hashes {
+        if line[start + k] != 35 {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+// Recognize raw string opener r" / r#" / br" / br#" / cr" / cr#" at index i.
+// Returns (consumed_len, hash_count) with consumed_len >= 2 and i + consumed_len <= line.len(), or (0, 0).
+#[total]
+fn try_raw_string_opener(line: &[u8], i: usize) -> (usize, usize)
+    requires { i < length line.now }
+    ensures { (result.0 ≡ 0) ⊎ ((2 ≤ result.0) × (result.0 ≤ length line.now - i)) }
+{
+    let n = line.len();
+    if i > 0 && scales_core::is_ident_char(line[i - 1]) {
+        return (0, 0);
+    }
+    let b0 = line[i];
+    let mut p = i;
+    if b0 == 114 {
+        p = i + 1;
+    } else if (b0 == 98 || b0 == 99) && i + 1 < n && line[i + 1] == 114 {
+        p = i + 2;
+    } else {
+        return (0, 0);
+    }
+    let mut hashes: usize = 0;
+    while p < n && line[p] == 35 {
+        hashes += 1;
+        p += 1;
+    }
+    if p < n && line[p] == 34 {
+        return ((p - i) + 1, hashes);
+    }
+    (0, 0)
+}
+
+// Recognize char literal ('x', '"', '\'', '\x22', '\u{22}') vs Rust lifetime ('a, 'static, '0).
+// Returns consumed length (>= 3, <= n - i) if char literal, or 0 if lifetime/other.
+#[total]
+fn try_char_literal_len(line: &[u8], i: usize) -> usize
+    requires { i < length line.now }
+    ensures { (result ≡ 0) ⊎ ((3 ≤ result) × (result ≤ length line.now - i)) }
+{
+    let n = line.len();
+    if line[i] != 39 {
+        return 0;
+    }
+    // Single unescaped ASCII char literal: 'c' where c != '\\' and c != '\''
+    if i + 2 < n && line[i + 1] < 128 && line[i + 1] != 92 && line[i + 1] != 39 && line[i + 2] == 39 {
+        return 3;
+    }
+    // Multibyte UTF-8 scalar char literal: 'é' (2 bytes), '⊤' (3 bytes), '😀' (4 bytes)
+    if i + 3 < n && line[i + 1] >= 194 && line[i + 1] <= 223 && line[i + 3] == 39 {
+        return 4;
+    }
+    if i + 4 < n && line[i + 1] >= 224 && line[i + 1] <= 239 && line[i + 4] == 39 {
+        return 5;
+    }
+    if i + 5 < n && line[i + 1] >= 240 && line[i + 1] <= 244 && line[i + 5] == 39 {
+        return 6;
+    }
+    // Escaped char literal: '\...' up to closing '\'' (bounded to <= 12 bytes)
+    if i + 3 < n && line[i + 1] == 92 {
+        let mut p = i + 3;
+        let max_p = if n - i > 12 { i + 12 } else { n };
+        while p < max_p {
+            if line[p] == 39 {
+                return (p - i) + 1;
+            }
+            p += 1;
+        }
+    }
+    0
+}
+
+#[total]
+fn push_n_spaces(dst: &mut Vec<u8>, count: usize) {
+    let mut k: usize = 0;
+    while k < count {
+        dst.push(32);
+        k += 1;
+    }
+}
+
+// Sound Rust/Rattle line lexer: handles nested /* ... */ comments, // line comments,
+// raw strings (r"...", r#"..."#, br#"..."# of arbitrary hash count), char/byte literals,
+// and multi-line "..." strings with `\<newline>` continuations.
+// When keep_quotes == true, string interiors are still blanked to spaces while opening/closing
+// `"` delimiters are preserved (so foreign ABI blocks match without false-positiving on string contents).
+#[total]
+pub fn strip_rt_line(line: &[u8], st: &mut LexState, keep_quotes: bool) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = line.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = line[i];
+        if st.block_depth > 0 {
+            if i + 1 < n && b == 47 && line[i + 1] == 42 {
+                if st.block_depth < 1000000 {
+                    st.block_depth += 1;
+                }
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else if i + 1 < n && b == 42 && line[i + 1] == 47 {
+                st.block_depth -= 1;
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else {
+                out.push(32);
+                i += 1;
+            }
+        } else if st.in_raw_str {
+            if b == 34 && st.raw_hashes < n - i && matches_n_hashes(line, i + 1, st.raw_hashes) {
+                let close_len = 1 + st.raw_hashes;
+                st.in_raw_str = false;
+                st.raw_hashes = 0;
+                if close_len <= n - i {
+                    if keep_quotes {
+                        out.push(34);
+                        push_n_spaces(&mut out, close_len - 1);
+                    } else {
+                        push_n_spaces(&mut out, close_len);
+                    }
+                    i += close_len;
+                } else {
+                    out.push(32);
+                    i += 1;
+                }
+            } else {
+                out.push(32);
+                i += 1;
+            }
+        } else if st.in_dq {
+            let mut is_closing = false;
+            if st.esc {
+                st.esc = false;
+            } else if b == 92 {
+                st.esc = true;
+            } else if b == 34 {
+                st.in_dq = false;
+                is_closing = true;
+            }
+            out.push(if keep_quotes && is_closing { 34 } else { 32 });
+            i += 1;
+        } else {
+            if i + 1 < n && b == 47 && line[i + 1] == 42 {
+                st.block_depth = 1;
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else if i + 1 < n && b == 47 && line[i + 1] == 47 {
+                break;
+            } else {
+                let (raw_len, hashes) = try_raw_string_opener(line, i);
+                if raw_len >= 2 {
+                    st.in_raw_str = true;
+                    st.raw_hashes = hashes;
+                    if keep_quotes {
+                        push_n_spaces(&mut out, raw_len - 1);
+                        out.push(34);
+                    } else {
+                        push_n_spaces(&mut out, raw_len);
+                    }
+                    i += raw_len;
+                } else if b == 39 {
+                    let clen = try_char_literal_len(line, i);
+                    if clen >= 3 {
+                        push_n_spaces(&mut out, clen);
+                        i += clen;
+                    } else {
+                        out.push(39);
+                        i += 1;
+                    }
+                } else if b == 34 {
+                    st.in_dq = true;
+                    st.esc = false;
+                    out.push(if keep_quotes { 34 } else { 32 });
+                    i += 1;
+                } else {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+    }
+    // In Rust/Rattle, a trailing `\` before `\n` is a string line continuation (escapes the newline,
+    // not byte 0 of the next line). Clear `esc` at EOL so line 2's closing `"` is never eaten.
+    if st.in_dq {
+        st.esc = false;
+    }
+    out
+}
+
+// Sound AnTT line lexer: handles string literals (preventing `"{-"` from opening block comments),
+// nested {- ... -} block comments, and BOL/space `--` line comments.
+#[total]
+pub fn strip_antt_comments_line(line: &[u8], st: &mut LexState) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = line.len();
+    let mut i: usize = 0;
+    while i < n {
+        let b = line[i];
+        if st.block_depth > 0 {
+            if i + 1 < n && b == 123 && line[i + 1] == 45 {
+                if st.block_depth < 1000000 {
+                    st.block_depth += 1;
+                }
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else if i + 1 < n && b == 45 && line[i + 1] == 125 {
+                st.block_depth -= 1;
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else {
+                out.push(32);
+                i += 1;
+            }
+        } else if st.in_dq {
+            if st.esc {
+                st.esc = false;
+            } else if b == 92 {
+                st.esc = true;
+            } else if b == 34 {
+                st.in_dq = false;
+            }
+            out.push(32);
+            i += 1;
+        } else {
+            if i + 1 < n && b == 123 && line[i + 1] == 45 {
+                st.block_depth = 1;
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else if i + 1 < n && b == 45 && line[i + 1] == 45 && (i == 0 || line[i - 1] == 32) {
+                break;
+            } else if b == 34 {
+                st.in_dq = true;
+                st.esc = false;
+                out.push(32);
+                i += 1;
+            } else {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    if st.in_dq {
+        st.esc = false;
+    }
+    out
+}
+
+#[total]
+fn has_closing_antt_comment(src: &[u8], start: usize) -> bool {
+    let n = src.len();
+    if n < 2 || start >= n - 1 {
+        return false;
+    }
+    let mut k = start;
+    while k < n - 1 {
+        if src[k] == 45 && src[k + 1] == 125 {
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+// Strip nested AnTT `{- ... -}` block comments from already-Rust-stripped `.rt` source bytes
+// (only entering `{-` when a matching `-}` exists later, preserving `\n` and avoiding unary `{-x}`).
+#[total]
+pub fn strip_antt_block_comments_bytes(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = src.len();
+    let mut depth: usize = 0;
+    let mut i: usize = 0;
+    while i < n {
+        let b = src[i];
+        if depth > 0 {
+            if i + 1 < n && b == 123 && src[i + 1] == 45 {
+                if depth < 1000000 {
+                    depth += 1;
+                }
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else if i + 1 < n && b == 45 && src[i + 1] == 125 {
+                depth -= 1;
+                out.push(32);
+                out.push(32);
+                i += 2;
+            } else if b == 10 {
+                out.push(10);
+                i += 1;
+            } else {
+                out.push(32);
+                i += 1;
+            }
+        } else if i + 1 < n && b == 123 && src[i + 1] == 45 && has_closing_antt_comment(src, i + 2) {
+            depth = 1;
+            out.push(32);
+            out.push(32);
+            i += 2;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[total]
+pub fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn ends_with(haystack: &[u8], suffix: &[u8]) -> bool {
+    if haystack.len() < suffix.len() {
+        return false;
+    }
+    let start = haystack.len() - suffix.len();
+    let mut i: usize = 0;
+    while i < suffix.len() {
+        if haystack[start + i] != suffix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn sort_byte_vecs(items: &mut Vec<Vec<u8>>) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    let mut i: usize = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && scales_core::bytes_lt(&items[j], &items[j - 1]) {
+            items.swap(j, j - 1);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+#[total]
+pub fn format_u64_decimal(mut v: u64) -> Vec<u8> {
+    if v == 0 {
+        let mut z: Vec<u8> = Vec::new();
+        z.push(48);
+        return z;
+    }
+    let mut rev: Vec<u8> = Vec::new();
+    while v > 0 {
+        rev.push((48 + (v % 10)) as u8);
+        v = v / 10;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = rev.len();
+    while i > 0 {
+        i -= 1;
+        out.push(rev[i]);
+    }
+    out
+}
+
+#[total]
+pub fn join_posix_path(base: &[u8], rel: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if base.len() == 0 || scales_core::bytes_eq(base, b".") {
+        scales_core::push_bytes(&mut out, rel);
+        return out;
+    }
+    let mut base_end = base.len();
+    while base_end > 1 && base[base_end - 1] == 47 {
+        base_end -= 1;
+    }
+    let mut i: usize = 0;
+    while i < base_end {
+        out.push(base[i]);
+        i += 1;
+    }
+    if rel.len() > 0 {
+        if out.len() > 0 && out[out.len() - 1] != 47 {
+            out.push(47);
+        }
+        scales_core::push_bytes(&mut out, rel);
+    }
+    out
+}
+
+#[total]
+pub fn parse_toml_section(line: &[u8]) -> u64 {
+    if scales_core::bytes_eq(line, b"[package]") {
+        return 1;
+    }
+    if scales_core::bytes_eq(line, b"[dependencies]")
+        || scales_core::bytes_eq(line, b"[workspace.dependencies]")
+    {
+        return 2;
+    }
+    if scales_core::bytes_eq(line, b"[proofs]")
+        || scales_core::bytes_eq(line, b"[verification]")
+        || scales_core::bytes_eq(line, b"[soundness]")
+    {
+        return 3;
+    }
+    if scales_core::bytes_eq(line, b"[audit]") {
+        return 4;
+    }
+    if scales_core::bytes_eq(line, b"[[crate]]") {
+        return 5;
+    }
+    if scales_core::bytes_eq(line, b"[build]")
+        || scales_core::bytes_eq(line, b"[workspace]")
+        || scales_core::bytes_eq(line, b"[policy]")
+    {
+        return 6;
+    }
+    if scales_core::bytes_eq(line, b"[toolchain]") {
+        return 7;
+    }
+    0
+}
+
+// Quote-aware key=value locator: never matches keys inside "..." or '...' string literals.
+#[total]
+pub fn find_key_value_start(line: &[u8], key: &[u8]) -> usize
+    ensures { result ≤ length line.now }
+{
+    let n = line.len();
+    let klen = key.len();
+    if klen == 0 || n <= klen {
+        return n;
+    }
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    let mut i: usize = 0;
+    while i < n {
+        let b = line[i];
+        if in_dq {
+            if esc {
+                esc = false;
+            } else if b == 92 {
+                esc = true;
+            } else if b == 34 {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == 39 {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == 34 {
+            in_dq = true;
+            i += 1;
+            continue;
+        }
+        if b == 39 {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if i + klen < n {
+            let boundary_ok =
+                i == 0 || scales_core::is_ascii_ws(line[i - 1]) || line[i - 1] == 123 || line[i - 1] == 44;
+            if boundary_ok {
+                let mut matched = true;
+                let mut k: usize = 0;
+                while k < klen {
+                    if line[i + k] != key[k] {
+                        matched = false;
+                    }
+                    k += 1;
+                }
+                if matched {
+                    let mut j = i + klen;
+                    while j < n && scales_core::is_ascii_ws(line[j]) {
+                        j += 1;
+                    }
+                    if j < n && line[j] == 61 {
+                        j += 1;
+                        while j < n && scales_core::is_ascii_ws(line[j]) {
+                            j += 1;
+                        }
+                        return j;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    n
+}
+
+#[total]
+pub fn has_single_quoted_value(line: &[u8], key: &[u8]) -> bool {
+    let j = find_key_value_start(line, key);
+    j < line.len() && line[j] == 39
+}
+
+// Reject quoted keys (`"proved" = false`, `{ "branch" = "main" }`) and dotted keys
+// (`evil.branch = "main"`) so TOML manifest/lockfile parsing fails closed with zero differential.
+#[total]
+pub fn has_quoted_or_dotted_toml_key(line: &[u8]) -> bool {
+    let n = line.len();
+    let mut in_dq = false;
+    let mut in_sq = false;
+    let mut esc = false;
+    let mut brace_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    let mut expect_key = true;
+    let mut i: usize = 0;
+    while i < n {
+        let b = line[i];
+        if in_dq {
+            if esc {
+                esc = false;
+            } else if b == 92 {
+                esc = true;
+            } else if b == 34 {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_sq {
+            if b == 39 {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if expect_key {
+            if scales_core::is_ascii_ws(b) {
+                i += 1;
+                continue;
+            }
+            if b == 61 {
+                expect_key = false;
+                i += 1;
+                continue;
+            }
+            if b == 125 && brace_depth > 0 {
+                brace_depth -= 1;
+                expect_key = false;
+                i += 1;
+                continue;
+            }
+            if b == 34 || b == 39 || b == 46 {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == 34 {
+            in_dq = true;
+        } else if b == 39 {
+            in_sq = true;
+        } else if b == 91 {
+            if bracket_depth < 1000 {
+                bracket_depth += 1;
+            }
+        } else if b == 93 && bracket_depth > 0 {
+            bracket_depth -= 1;
+        } else if b == 123 {
+            if brace_depth < 1000 {
+                brace_depth += 1;
+            }
+            if bracket_depth == 0 {
+                expect_key = true;
+            }
+        } else if b == 125 && brace_depth > 0 {
+            brace_depth -= 1;
+        } else if b == 44 && brace_depth > 0 && bracket_depth == 0 {
+            expect_key = true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn extract_quoted_value(line: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = line.len();
+    let mut j = find_key_value_start(line, key);
+    if j >= n || line[j] != 34 {
+        return out;
+    }
+    j += 1;
+    while j < n && line[j] != 34 {
+        out.push(line[j]);
+        j += 1;
+    }
+    out
+}
+
+// Extract either a double-quoted `"..."` or single-quoted `'...'` TOML string value (empty if missing/unclosed).
+#[total]
+pub fn extract_toml_string_value(line: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = line.len();
+    let mut j = find_key_value_start(line, key);
+    if j >= n || (line[j] != 34 && line[j] != 39) {
+        return out;
+    }
+    let quote = line[j];
+    j += 1;
+    while j < n && line[j] != quote {
+        out.push(line[j]);
+        j += 1;
+    }
+    if j >= n || line[j] != quote {
+        return Vec::new();
+    }
+    out
+}
+
+#[total]
+pub fn extract_any_string_or_bare_value(line: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = line.len();
+    let mut j = find_key_value_start(line, key);
+    if j >= n {
+        return out;
+    }
+    if line[j] == 34 {
+        return extract_quoted_value(line, key);
+    }
+    if line[j] == 39 {
+        j += 1;
+        while j < n && line[j] != 39 {
+            out.push(line[j]);
+            j += 1;
+        }
+        return out;
+    }
+    while j < n && !scales_core::is_ascii_ws(line[j]) && line[j] != 44 && line[j] != 125 {
+        out.push(line[j]);
+        j += 1;
+    }
+    out
+}
+
+#[total]
+pub fn collect_quoted_items_until_close(slice: &[u8], items: &mut Vec<Vec<u8>>) -> bool {
+    let n = slice.len();
+    let mut j: usize = 0;
+    while j < n {
+        if slice[j] == 93 {
+            return true;
+        }
+        if slice[j] == 34 || slice[j] == 39 {
+            let quote = slice[j];
+            j += 1;
+            let mut cur: Vec<u8> = Vec::new();
+            while j < n && slice[j] != quote {
+                cur.push(slice[j]);
+                j += 1;
+            }
+            if cur.len() > 0 {
+                items.push(cur);
+            }
+            if j < n && slice[j] == quote {
+                j += 1;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    false
+}
+
+#[total]
+pub fn extract_string_array_state(line: &[u8], key: &[u8]) -> (Vec<Vec<u8>>, bool) {
+    let mut items: Vec<Vec<u8>> = Vec::new();
+    let n = line.len();
+    let j = find_key_value_start(line, key);
+    if j >= n {
+        return (items, false);
+    }
+    if line[j] == 34 || line[j] == 39 {
+        let single = extract_any_string_or_bare_value(line, key);
+        if single.len() > 0 {
+            items.push(single);
+        }
+        return (items, false);
+    }
+    if line[j] != 91 {
+        return (items, false);
+    }
+    let rest = line.split_at(j + 1).1;
+    let closed = collect_quoted_items_until_close(rest, &mut items);
+    (items, !closed)
+}
+
+// Returns 0 if key absent, 1 if false, 2 if true
+#[total]
+pub fn extract_bool_value(line: &[u8], key: &[u8]) -> u64 {
+    let n = line.len();
+    let j = find_key_value_start(line, key);
+    if j >= n {
+        return 0;
+    }
+    let mut tok: Vec<u8> = Vec::new();
+    let mut k = j;
+    while k < n && scales_core::is_ident_char(line[k]) {
+        tok.push(line[k]);
+        k += 1;
+    }
+    if scales_core::bytes_eq(&tok, b"false") {
+        return 1;
+    }
+    if scales_core::bytes_eq(&tok, b"true") {
+        return 2;
+    }
+    0
+}
+
+#[total]
+pub fn extract_dep_key(line: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = line.len();
+    let mut i: usize = 0;
+    while i < n && (scales_core::is_ident_char(line[i]) || line[i] == 45) {
+        out.push(line[i]);
+        i += 1;
+    }
+    while i < n && scales_core::is_ascii_ws(line[i]) {
+        i += 1;
+    }
+    if out.len() > 0 && i < n && line[i] == 61 {
+        return out;
+    }
+    Vec::new()
+}
+
+#[total]
+pub fn split_ws_tokens(line: &[u8]) -> Vec<Vec<u8>> {
+    let mut toks: Vec<Vec<u8>> = Vec::new();
+    let n = line.len();
+    let mut i: usize = 0;
+    while i < n {
+        while i < n && scales_core::is_ascii_ws(line[i]) {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let mut cur: Vec<u8> = Vec::new();
+        cur.push(line[i]);
+        i += 1;
+        while i < n && !scales_core::is_ascii_ws(line[i]) {
+            cur.push(line[i]);
+            i += 1;
+        }
+        toks.push(cur);
+    }
+    toks
+}
+
+#[total]
+pub fn parse_u64_ascii(tok: &[u8]) -> Option<u64> {
+    if tok.len() == 0 || tok.len() > 18 {
+        return None;
+    }
+    let mut val: u64 = 0;
+    let mut i: usize = 0;
+    while i < tok.len() {
+        let b = tok[i];
+        if b < 48 || b > 57 {
+            return None;
+        }
+        if val > 1000000000000000000 {
+            return None;
+        }
+        val = val * 10 + ((b - 48) as u64);
+        i += 1;
+    }
+    Some(val)
+}
+
+#[total]
+pub fn is_hex_sha64(s: &[u8]) -> bool {
+    if s.len() != 64 {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < 64 {
+        let b = s[i];
+        let is_digit = b >= 48 && b <= 57;
+        let is_lowhex = b >= 97 && b <= 102;
+        if !is_digit && !is_lowhex {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[total]
+pub fn push_normalized_clean_tokens(dst: &mut Vec<u8>, stripped: &[u8]) {
+    let mut i: usize = 0;
+    let mut need_sp = false;
+    while i < stripped.len() {
+        let b = stripped[i];
+        if scales_core::is_ascii_ws(b) {
+            if dst.len() > 0 {
+                need_sp = true;
+            }
+        } else {
+            if need_sp {
+                dst.push(32);
+                need_sp = false;
+            }
+            dst.push(b);
+        }
+        i += 1;
+    }
+}
+
+#[total]
+pub fn append_spec_tokens_from_lines(dst: &mut Vec<u8>, spec_lines: &[Vec<u8>], is_antt: bool) {
+    let mut st = new_lex_state();
+    let mut sl: usize = 0;
+    while sl < spec_lines.len() {
+        let clean = if is_antt {
+            strip_antt_comments_line(&spec_lines[sl], &mut st)
+        } else {
+            strip_rt_line(&spec_lines[sl], &mut st, false)
+        };
+        push_normalized_clean_tokens(dst, &clean);
+        sl += 1;
+    }
+}
+
+#[total]
+pub fn fnv1a_hex16(data: &[u8]) -> Vec<u8> {
+    let mut h: u64 = 14695981039346656037;
+    let mut i: usize = 0;
+    while i < data.len() {
+        h = h ^ (data[i] as u64);
+        h = h.wrapping_mul(1099511628211);
+        i += 1;
+    }
+    let hex = b"0123456789abcdef";
+    let mut out: Vec<u8> = Vec::new();
+    let mut idx: u32 = 0;
+    while idx < 16 {
+        let shift = (15 - idx) * 4;
+        let nib = ((h >> shift) & 15) as usize;
+        out.push(hex[nib]);
+        idx += 1;
+    }
+    out
+}
+
+#[total]
+pub fn find_crate_index(crates: &[scales_core::CrateInfo], name: &[u8]) -> Option<usize>
+    ensures { (idx : ℕ) → result ≡ Some idx → idx < length crates.now }
+{
+    let mut i: usize = 0;
+    while i < crates.len() {
+        if scales_core::bytes_eq(&crates[i].name, name) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[total]
+pub fn crate_dir_prefix(root: &[u8]) -> Vec<u8> {
+    let n = root.len();
+    let mut i: usize = 0;
+    while n >= 5 && i <= n - 5 {
+        if root[i] == 47
+            && root[i + 1] == 115
+            && root[i + 2] == 114
+            && root[i + 3] == 99
+            && root[i + 4] == 47
+        {
+            let mut out: Vec<u8> = Vec::new();
+            let mut k: usize = 0;
+            while k <= i {
+                out.push(root[k]);
+                k += 1;
+            }
+            return out;
+        }
+        i += 1;
+    }
+    Vec::new()
+}
+
+#[total]
+pub fn find_spec_owner(crates: &[scales_core::CrateInfo], relpath: &[u8]) -> usize
+    requires { 0 < length crates.now }
+    ensures { result < length crates.now }
+{
+    let mut best: usize = 0;
+    let mut best_len: usize = 0;
+    let mut c: usize = 0;
+    while c < crates.len() {
+        let pfx = crate_dir_prefix(&crates[c].root_path);
+        if pfx.len() > best_len && starts_with(relpath, &pfx) {
+            best = c;
+            best_len = pfx.len();
+        }
+        c += 1;
+    }
+    best
+}
+
+#[total]
+pub fn is_spec_file(rel: &[u8]) -> bool {
+    ends_with(rel, b".rt") || ends_with(rel, b".rs") || ends_with(rel, b".antt")
+}
+
+#[total]
+pub fn match_at(buf: &[u8], pos: usize, pat: &[u8]) -> bool {
+    let n = buf.len();
+    let pn = pat.len();
+    if pos > n || pn > n - pos {
+        return false;
+    }
+    let mut k: usize = 0;
+    while k < pn {
+        if buf[pos + k] != pat[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+#[total]
+fn is_delim_punct(b: u8) -> bool {
+    b == 123 || b == 125 || b == 40 || b == 41 || b == 58 || b == 60 || b == 62
+        || b == 44 || b == 61 || b == 91 || b == 93 || b == 34
+}
+
+// Collapse all ASCII whitespace runs into single spaces, dropping spaces adjacent to delimiter punctuation.
+#[total]
+pub fn build_compact_stream(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let n = src.len();
+    let mut i: usize = 0;
+    let mut pending_sp = false;
+    while i < n {
+        let b = src[i];
+        if scales_core::is_ascii_ws(b) || b == 10 || b == 13 {
+            if out.len() > 0 && !is_delim_punct(out[out.len() - 1]) {
+                pending_sp = true;
+            }
+        } else {
+            if pending_sp && !is_delim_punct(b) {
+                out.push(32);
+            }
+            pending_sp = false;
+            out.push(b);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[total]
+fn match_kw_at(buf: &[u8], pos: usize, kw: &[u8]) -> bool {
+    let n = buf.len();
+    let kl = kw.len();
+    if pos > n || kl > n - pos {
+        return false;
+    }
+    if pos > 0 && scales_core::is_ident_char(buf[pos - 1]) {
+        return false;
+    }
+    if !match_at(buf, pos, kw) {
+        return false;
+    }
+    pos + kl >= n || !scales_core::is_ident_char(buf[pos + kl])
+}
+
+#[total]
+fn rt_clause_kw_len(buf: &[u8], pos: usize) -> usize
+    ensures { result ≤ 14 }
+{
+    if match_kw_at(buf, pos, b"ensures") {
+        return 7;
+    }
+    if match_kw_at(buf, pos, b"requires") {
+        return 8;
+    }
+    if match_kw_at(buf, pos, b"total_if") {
+        return 8;
+    }
+    if match_kw_at(buf, pos, b"panics_only_if") {
+        return 14;
+    }
+    if match_kw_at(buf, pos, b"canceled") {
+        return 8;
+    }
+    if match_kw_at(buf, pos, b"always") {
+        return 6;
+    }
+    if match_kw_at(buf, pos, b"ghost") {
+        return 5;
+    }
+    if match_kw_at(buf, pos, b"spec") {
+        return 4;
+    }
+    0
+}
+
+#[total]
+fn preceded_by_non_clause_token(buf: &[u8], pos: usize) -> bool {
+    if pos > buf.len() {
+        return false;
+    }
+    let mut p = pos;
+    while p > 0 && (scales_core::is_ascii_ws(buf[p - 1]) || buf[p - 1] == 10 || buf[p - 1] == 13) {
+        p -= 1;
+    }
+    if p == 0 {
+        return false;
+    }
+    let b = buf[p - 1];
+    if b == 61 || b == 40 || b == 44 || b == 58 || b == 38 || b == 124 || b == 33 {
+        return true;
+    }
+    if !scales_core::is_ident_char(b) {
+        return false;
+    }
+    let mut start = p;
+    while start > 0 && scales_core::is_ident_char(buf[start - 1]) {
+        start -= 1;
+    }
+    let tok = buf.split_at(p).0.split_at(start).1;
+    scales_core::bytes_eq(tok, b"if")
+        || scales_core::bytes_eq(tok, b"while")
+        || scales_core::bytes_eq(tok, b"match")
+        || scales_core::bytes_eq(tok, b"return")
+        || scales_core::bytes_eq(tok, b"let")
+        || scales_core::bytes_eq(tok, b"for")
+        || scales_core::bytes_eq(tok, b"in")
+}
+
+// Detect `--` AnTT comment marker inside Rattle contract clauses with NO 72-byte spacing ceiling
+// and without false-positiving on control-flow expressions like `if spec { --x }`.
+#[total]
+pub fn has_rt_clause_inline_dash(joined: &[u8]) -> bool {
+    let n = joined.len();
+    let mut i: usize = 0;
+    while i < n {
+        let kl = rt_clause_kw_len(joined, i);
+        if kl > 0 && kl <= n - i && !preceded_by_non_clause_token(joined, i) {
+            let mut p = i + kl;
+            while p < n
+                && (scales_core::is_ascii_ws(joined[p])
+                    || joined[p] == 10
+                    || joined[p] == 13
+                    || scales_core::is_ident_char(joined[p]))
+            {
+                p += 1;
+            }
+            if p < n && joined[p] == 123 {
+                let mut q = p + 1;
+                let mut depth: usize = 1;
+                while q < n && depth > 0 {
+                    let b = joined[q];
+                    if b == 123 {
+                        if depth < 1000 {
+                            depth += 1;
+                        }
+                    } else if b == 125 {
+                        depth -= 1;
+                    } else if b == 45 && q + 1 < n && joined[q + 1] == 45 {
+                        return true;
+                    }
+                    q += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+// Check if brace body starting at open_brace+1 is vacuous:
+// want_top == true: only ⊤, ×, ¬ ⊥ / ¬⊥, parens, spaces
+// want_top == false: only ⊥, ×, ¬ ⊤ / ¬⊤, parens, spaces
+#[total]
+pub fn brace_body_is_vacuous(buf: &[u8], body_start: usize, want_top: bool) -> bool {
+    let n = buf.len();
+    let mut p = body_start;
+    let mut saw_target = false;
+    while p < n {
+        let b = buf[p];
+        if b == 125 {
+            return saw_target;
+        }
+        if b == 32 || b == 40 || b == 41 {
+            p += 1;
+        } else if match_at(buf, p, b"\xc3\x97") {
+            p += 2;
+        } else if want_top && match_at(buf, p, b"\xe2\x8a\xa4") {
+            saw_target = true;
+            p += 3;
+        } else if want_top && match_at(buf, p, b"\xc2\xac \xe2\x8a\xa5") {
+            saw_target = true;
+            p += 6;
+        } else if want_top && match_at(buf, p, b"\xc2\xac\xe2\x8a\xa5") {
+            saw_target = true;
+            p += 5;
+        } else if !want_top && match_at(buf, p, b"\xe2\x8a\xa5") {
+            saw_target = true;
+            p += 3;
+        } else if !want_top && match_at(buf, p, b"\xc2\xac \xe2\x8a\xa4") {
+            saw_target = true;
+            p += 6;
+        } else if !want_top && match_at(buf, p, b"\xc2\xac\xe2\x8a\xa4") {
+            saw_target = true;
+            p += 5;
+        } else {
+            return false;
+        }
+    }
+    false
+}
+
+#[total]
+fn skip_optional_clause_labels(compact: &[u8], start: usize) -> usize {
+    let n = compact.len();
+    if start > n {
+        return n;
+    }
+    let mut p = start;
+    while p < n && (compact[p] == 32 || scales_core::is_ident_char(compact[p])) {
+        p += 1;
+    }
+    p
+}
+
+// Scan compact stream for vacuous `{ ⊤ }`, `{ ⊤ × ⊤ }`, `{ ¬ ⊥ }`, named/unnamed
+// `requires [label] { ⊥ }`, `total_if [label] { ⊥ }`, `panics_only_if [label] { ⊤ }`, and `ensures [label] { ⊤ }`.
+#[total]
+pub fn has_vacuous_clause_stream(compact: &[u8], is_antt: bool) -> bool {
+    let n = compact.len();
+    let mut i: usize = 0;
+    while i < n {
+        if !is_antt {
+            if match_kw_at(compact, i, b"requires") {
+                let p = skip_optional_clause_labels(compact, i + 8);
+                if p < n && compact[p] == 123 && brace_body_is_vacuous(compact, p + 1, false) {
+                    return true;
+                }
+            }
+            if match_kw_at(compact, i, b"total_if") {
+                let p = skip_optional_clause_labels(compact, i + 8);
+                if p < n && compact[p] == 123 && brace_body_is_vacuous(compact, p + 1, false) {
+                    return true;
+                }
+            }
+            if match_kw_at(compact, i, b"panics_only_if") {
+                let p = skip_optional_clause_labels(compact, i + 14);
+                if p < n && compact[p] == 123 && brace_body_is_vacuous(compact, p + 1, true) {
+                    return true;
+                }
+            }
+            if match_kw_at(compact, i, b"ensures") {
+                let p = skip_optional_clause_labels(compact, i + 7);
+                if p < n && compact[p] == 123 && brace_body_is_vacuous(compact, p + 1, true) {
+                    return true;
+                }
+            }
+        }
+        if compact[i] == 123 && brace_body_is_vacuous(compact, i + 1, true) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+fn antt_eq_continues_on_next_line(joined: &[u8], nl_pos: usize) -> bool {
+    let n = joined.len();
+    if nl_pos > n {
+        return false;
+    }
+    let mut k = nl_pos;
+    let mut indented = false;
+    while k < n {
+        let b = joined[k];
+        if b == 10 {
+            indented = false;
+            k += 1;
+        } else if b == 32 || b == 9 {
+            indented = true;
+            k += 1;
+        } else {
+            if b == 59 || b == 125 {
+                return false;
+            }
+            return indented
+                || match_at(joined, k, b"\xc3\x97")
+                || match_at(joined, k, b"\xe2\x86\x92")
+                || match_at(joined, k, b"\xe2\x86\x94")
+                || match_at(joined, k, b"\xe2\x89\xa1")
+                || b == 41 || b == 43 || b == 42 || b == 47 || b == 92 || b == 124 || b == 38;
+        }
+    }
+    false
+}
+
+// Detect vacuous AnTT `= ⊤`, `= ⊤ × ⊤`, `= ¬ ⊥` definitions without false-positiving on multi-line
+// `my_spec =\n  ⊤\n  × (x ≡ 1)`.
+#[total]
+pub fn has_antt_vacuous_eq(joined: &[u8]) -> bool {
+    let n = joined.len();
+    let mut i: usize = 0;
+    while i < n {
+        if joined[i] == 61 {
+            let mut p = i + 1;
+            let mut saw_top = false;
+            let mut valid = true;
+            while p < n {
+                let b = joined[p];
+                if b == 59 || b == 125 {
+                    if saw_top {
+                        return true;
+                    }
+                    valid = false;
+                    break;
+                } else if b == 10 {
+                    if saw_top && !antt_eq_continues_on_next_line(joined, p) {
+                        return true;
+                    }
+                    p += 1;
+                } else if b == 32 || b == 9 || b == 40 || b == 41 {
+                    p += 1;
+                } else if match_at(joined, p, b"\xe2\x8a\xa4") {
+                    saw_top = true;
+                    p += 3;
+                } else if match_at(joined, p, b"\xc2\xac \xe2\x8a\xa5") {
+                    saw_top = true;
+                    p += 6;
+                } else if match_at(joined, p, b"\xc2\xac\xe2\x8a\xa5") {
+                    saw_top = true;
+                    p += 5;
+                } else if match_at(joined, p, b"\xc3\x97") {
+                    p += 2;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && saw_top {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn lint_spec_file_lines_mode(lines: &[Vec<u8>], is_antt: bool) -> Result<(), Vec<u8>> {
+    let mut st = new_lex_state();
+    let mut joined: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let clean = if is_antt {
+            strip_antt_comments_line(&lines[i], &mut st)
+        } else {
+            strip_rt_line(&lines[i], &mut st, false)
+        };
+        if scales_core::line_has_vacuous_spec(&clean) {
+            return Err(make_err(b"ERR VacuousSpec: detected vacuous Top contract\n"));
+        }
+        if scales_core::line_has_pattern_shadowing(&clean) {
+            return Err(make_err(b"ERR PatternShadowing: unqualified uppercase binding\n"));
+        }
+        scales_core::push_bytes(&mut joined, &clean);
+        joined.push(10);
+        i += 1;
+    }
+    let clean_joined = if is_antt {
+        joined
+    } else {
+        strip_antt_block_comments_bytes(&joined)
+    };
+    let compact = build_compact_stream(&clean_joined);
+    if has_vacuous_clause_stream(&compact, is_antt)
+        || (is_antt && has_antt_vacuous_eq(&clean_joined))
+    {
+        return Err(make_err(b"ERR VacuousSpec: detected vacuous contract clause\n"));
+    }
+    if !is_antt && has_rt_clause_inline_dash(&clean_joined) {
+        return Err(make_err(b"ERR InlineClauseTruncation: -- inside contract clause truncates remainder\n"));
+    }
+    Ok(())
+}
+
+#[total]
+pub fn clone_crate_info(c: &scales_core::CrateInfo, new_id: usize) -> scales_core::CrateInfo {
+    let mut deps_copy: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < c.deps.len() {
+        deps_copy.push(c.deps[i]);
+        i += 1;
+    }
+    let mut axioms_copy: Vec<Vec<u8>> = Vec::new();
+    push_cloned_vecs(&mut axioms_copy, &c.axioms);
+    scales_core::CrateInfo {
+        id: new_id,
+        name: c.name.clone(),
+        version: c.version.clone(),
+        is_bin: c.is_bin,
+        root_path: c.root_path.clone(),
+        proved: c.proved,
+        foreign: c.foreign,
+        source_hash: c.source_hash.clone(),
+        contract_hash: c.contract_hash.clone(),
+        locked_contract_hash: c.locked_contract_hash.clone(),
+        deps: deps_copy,
+        axioms: axioms_copy,
+    }
+}
+
+#[total]
+pub fn bytes_in_vec_list(list: &[Vec<u8>], target: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if scales_core::bytes_eq(&list[i], target) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[total]
+pub fn exe_basename_allowlisted(exe: &[u8]) -> bool {
+    if exe.len() == 0 || exe[0] != 47 {
+        return false;
+    }
+    let mut i: usize = 0;
+    let mut last_slash: usize = 0;
+    while i < exe.len() {
+        if exe[i] == 0 {
+            return false;
+        }
+        if exe[i] == 47 {
+            last_slash = i;
+        }
+        i += 1;
+    }
+    let base = exe.split_at(last_slash + 1).1;
+    scales_core::bytes_eq(base, b"rattle") || scales_core::bytes_eq(base, b"antt-core")
+}
+
+#[total]
+fn push_cloned_vecs(dst: &mut Vec<Vec<u8>>, src: &[Vec<u8>]) {
+    let mut k: usize = 0;
+    while k < src.len() {
+        dst.push(src[k].clone());
+        k += 1;
+    }
+}
+
+#[derive(Drop)]
+pub struct ParsedManifest {
+    pub crates: Vec<scales_core::CrateInfo>,
+    pub dep_names: Vec<Vec<Vec<u8>>>,
+    pub dep_paths: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    pub allowed_axioms: Vec<Vec<u8>>,
+    pub allow_unproved: Vec<Vec<u8>>,
+}
+
+#[total]
+fn apply_open_array_line(
+    line: &[u8],
+    open_array_kind: &mut u64,
+    crates: &mut Vec<scales_core::CrateInfo>,
+    allowed_axioms: &mut Vec<Vec<u8>>,
+    allow_unproved: &mut Vec<Vec<u8>>,
+)
+    ensures { length crates.new ≡ length crates.old }
+{
+    let mut cont_items: Vec<Vec<u8>> = Vec::new();
+    let closed = collect_quoted_items_until_close(line, &mut cont_items);
+    if *open_array_kind == 1 && crates.len() > 0 {
+        let last = crates.len() - 1;
+        push_cloned_vecs(&mut crates[last].axioms, &cont_items);
+    } else if *open_array_kind == 2 {
+        push_cloned_vecs(allowed_axioms, &cont_items);
+    } else if *open_array_kind == 3 {
+        push_cloned_vecs(allow_unproved, &cont_items);
+    } else if *open_array_kind == 4 && crates.len() > 0 && cont_items.len() > 0 {
+        let last = crates.len() - 1;
+        crates[last].proved = false;
+    }
+    if closed {
+        *open_array_kind = 0;
+    }
+}
+
+#[total]
+fn parse_package_line(
+    line: &[u8],
+    max_crates: usize,
+    pkg_has_crate: &mut bool,
+    pending_kind_bin: &mut bool,
+    pending_root: &mut Vec<u8>,
+    crates: &mut Vec<scales_core::CrateInfo>,
+    dep_names: &mut Vec<Vec<Vec<u8>>>,
+    dep_paths: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+) -> Result<(), Vec<u8>>
+    requires { (length crates.old ≤ max_crates) × (length dep_names.old ≡ length crates.old) × (length dep_paths.old ≡ length crates.old) }
+    ensures { (length crates.new ≤ max_crates) × (length dep_names.new ≡ length crates.new) × (length dep_paths.new ≡ length crates.new) }
+{
+    if has_single_quoted_value(line, b"name")
+        || has_single_quoted_value(line, b"kind")
+        || has_single_quoted_value(line, b"root")
+    {
+        return Err(make_err(b"ERR MalformedInput: single-quoted TOML strings not permitted\n"));
+    }
+    let name = extract_quoted_value(line, b"name");
+    if name.len() > 0 {
+        if crates.len() >= max_crates {
+            return Err(make_err(b"ERR WorkspaceTooLarge: exceeded crate limit\n"));
+        }
+        let init_bin = *pending_kind_bin;
+        let init_root = pending_root.clone();
+        *pending_kind_bin = false;
+        *pending_root = Vec::new();
+        *pkg_has_crate = true;
+        crates.push(scales_core::CrateInfo {
+            id: crates.len(),
+            name,
+            version: Vec::new(),
+            is_bin: init_bin,
+            root_path: init_root,
+            proved: true,
+            foreign: false,
+            source_hash: Vec::new(),
+            contract_hash: Vec::new(),
+            locked_contract_hash: Vec::new(),
+            deps: Vec::new(),
+            axioms: Vec::new(),
+        });
+        dep_names.push(Vec::new());
+        dep_paths.push(Vec::new());
+    }
+    let kind = extract_quoted_value(line, b"kind");
+    if scales_core::bytes_eq(&kind, b"bin") {
+        if *pkg_has_crate && crates.len() > 0 {
+            let last = crates.len() - 1;
+            crates[last].is_bin = true;
+        } else {
+            *pending_kind_bin = true;
+        }
+    }
+    let root = extract_quoted_value(line, b"root");
+    if root.len() > 0 {
+        if path_starts_with_skip_dir(&root) {
+            return Err(make_err(b"ERR InvalidCrateRoot: crate root inside skipped directory\n"));
+        }
+        if *pkg_has_crate && crates.len() > 0 {
+            let last = crates.len() - 1;
+            crates[last].root_path = root;
+        } else {
+            *pending_root = root;
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn parse_dep_line(
+    line: &[u8],
+    forbid_single_quoted_path: bool,
+    crates_len: usize,
+    dep_names: &mut Vec<Vec<Vec<u8>>>,
+    dep_paths: &mut Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+) -> Result<(), Vec<u8>>
+    requires { (length dep_names.old ≡ crates_len) × (length dep_paths.old ≡ crates_len) }
+    ensures { (length dep_names.new ≡ crates_len) × (length dep_paths.new ≡ crates_len) }
+{
+    if crates_len == 0 {
+        return Err(make_err(b"ERR MalformedInput: [dependencies] section before [package]\n"));
+    }
+    let last = crates_len - 1;
+    if forbid_single_quoted_path && has_single_quoted_value(line, b"path") {
+        return Err(make_err(b"ERR MalformedInput: single-quoted dependency path not permitted\n"));
+    }
+    if find_key_value_start(line, b"branch") < line.len()
+        || find_key_value_start(line, b"tag") < line.len()
+    {
+        return Err(make_err(b"ERR FloatingRev: branch/tag dependencies forbidden; pin 40-char hex rev\n"));
+    }
+    if find_key_value_start(line, b"rev") < line.len() {
+        let rev = extract_any_string_or_bare_value(line, b"rev");
+        if !scales_core::is_hex_sha40(&rev) {
+            return Err(make_err(b"ERR FloatingRev: dependency rev must be 40-char lowercase hex SHA\n"));
+        }
+    }
+    let dkey = extract_dep_key(line);
+    if dkey.len() > 0 {
+        dep_names[last].push(dkey.clone());
+        let dpath = extract_quoted_value(line, b"path");
+        if dpath.len() > 0 {
+            dep_paths[last].push((dkey, dpath));
+        }
+    }
+    Ok(())
+}
+
+#[total]
+fn parse_verification_line(
+    line: &[u8],
+    open_array_kind: &mut u64,
+    crates: &mut Vec<scales_core::CrateInfo>,
+    allowed_axioms: &mut Vec<Vec<u8>>,
+    allow_unproved: &mut Vec<Vec<u8>>,
+) -> Result<(), Vec<u8>>
+    ensures { length crates.new ≡ length crates.old }
+{
+    let (allowed_arr, allowed_open) = extract_string_array_state(line, b"allowed_axioms");
+    push_cloned_vecs(allowed_axioms, &allowed_arr);
+    if allowed_open {
+        *open_array_kind = 2;
+    }
+    let (allow_unp, allow_unp_open) = extract_string_array_state(line, b"allow_unproved");
+    push_cloned_vecs(allow_unproved, &allow_unp);
+    if allow_unp_open {
+        *open_array_kind = 3;
+    }
+    if crates.len() == 0 {
+        if extract_bool_value(line, b"proved") != 0
+            || extract_bool_value(line, b"foreign") != 0
+            || find_key_value_start(line, b"axiom") < line.len()
+            || find_key_value_start(line, b"axioms") < line.len()
+            || find_key_value_start(line, b"unproved") < line.len()
+        {
+            return Err(make_err(b"ERR MalformedInput: crate verification field before [package]\n"));
+        }
+    } else {
+        let last = crates.len() - 1;
+        let proved_b = extract_bool_value(line, b"proved");
+        if proved_b == 1 {
+            crates[last].proved = false;
+        }
+        let foreign_b = extract_bool_value(line, b"foreign");
+        if foreign_b == 2 {
+            crates[last].foreign = true;
+        }
+        let (ax_single, ax_single_open) = extract_string_array_state(line, b"axiom");
+        push_cloned_vecs(&mut crates[last].axioms, &ax_single);
+        if ax_single_open {
+            *open_array_kind = 1;
+        }
+        let (ax_arr, ax_open) = extract_string_array_state(line, b"axioms");
+        push_cloned_vecs(&mut crates[last].axioms, &ax_arr);
+        if ax_open {
+            *open_array_kind = 1;
+        }
+        let (unp_arr, unp_open) = extract_string_array_state(line, b"unproved");
+        if unp_arr.len() > 0 {
+            crates[last].proved = false;
+        }
+        if unp_open {
+            *open_array_kind = 4;
+        }
+    }
+    Ok(())
+}
+
+#[total]
+pub fn parse_manifest_lines(
+    manifest_lines: &[Vec<u8>],
+    max_crates: usize,
+    forbid_single_quoted_path: bool,
+) -> Result<ParsedManifest, Vec<u8>>
+    ensures ok {
+        (m : _) → result ≡ Ok m
+            → (length m.crates ≤ max_crates)
+                × (length m.dep_names ≡ length m.crates)
+                × (length m.dep_paths ≡ length m.crates)
+    }
+{
+    let mut crates: Vec<scales_core::CrateInfo> = Vec::new();
+    let mut dep_names: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut dep_paths: Vec<Vec<(Vec<u8>, Vec<u8>)>> = Vec::new();
+    let mut allowed_axioms: Vec<Vec<u8>> = Vec::new();
+    let mut allow_unproved: Vec<Vec<u8>> = Vec::new();
+    let mut section: u64 = 0;
+    let mut open_array_kind: u64 = 0;
+    let mut pkg_has_crate = false;
+    let mut pending_kind_bin = false;
+    let mut pending_root: Vec<u8> = Vec::new();
+
+    let mut mi: usize = 0;
+    while mi < manifest_lines.len() {
+        let line = strip_toml_comment(&manifest_lines[mi]);
+        if line.len() == 0 {
+            mi += 1;
+            continue;
+        }
+        if has_triple_quote(&line) {
+            return Err(make_err(b"ERR MalformedInput: multi-line TOML triple-quoted strings not permitted\n"));
+        }
+        if open_array_kind != 0 {
+            apply_open_array_line(&line, &mut open_array_kind, &mut crates, &mut allowed_axioms, &mut allow_unproved);
+            mi += 1;
+            continue;
+        }
+        if line[0] == 91 {
+            if (section == 1 || section == 5) && !pkg_has_crate && (pending_kind_bin || pending_root.len() > 0) {
+                return Err(make_err(b"ERR MalformedInput: [package] section missing name\n"));
+            }
+            let next_sec = parse_toml_section(&line);
+            if next_sec == 0 {
+                return Err(make_err(b"ERR MalformedInput: unrecognized section header\n"));
+            }
+            section = next_sec;
+            if section == 1 || section == 5 {
+                pkg_has_crate = false;
+                pending_kind_bin = false;
+                pending_root = Vec::new();
+            }
+            mi += 1;
+            continue;
+        }
+        if has_quoted_or_dotted_toml_key(&line) {
+            return Err(make_err(b"ERR MalformedInput: quoted or dotted TOML keys not permitted\n"));
+        }
+        if section == 1 || section == 5 {
+            parse_package_line(
+                &line,
+                max_crates,
+                &mut pkg_has_crate,
+                &mut pending_kind_bin,
+                &mut pending_root,
+                &mut crates,
+                &mut dep_names,
+                &mut dep_paths,
+            )?;
+        } else if section == 2 {
+            parse_dep_line(&line, forbid_single_quoted_path, crates.len(), &mut dep_names, &mut dep_paths)?;
+        } else if section == 3 {
+            parse_verification_line(&line, &mut open_array_kind, &mut crates, &mut allowed_axioms, &mut allow_unproved)?;
+        }
+        mi += 1;
+    }
+
+    if (section == 1 || section == 5) && !pkg_has_crate && (pending_kind_bin || pending_root.len() > 0) {
+        return Err(make_err(b"ERR MalformedInput: [package] section missing name\n"));
+    }
+
+    Ok(ParsedManifest {
+        crates,
+        dep_names,
+        dep_paths,
+        allowed_axioms,
+        allow_unproved,
+    })
+}
+
+#[total]
+pub fn apply_lockfile_lines(lock_lines: &[Vec<u8>], crates: &mut Vec<scales_core::CrateInfo>) -> Result<(), Vec<u8>>
+    ensures { length crates.new ≡ length crates.old }
+{
+    let mut lock_sec: u64 = 0;
+    let mut pending_name: Vec<u8> = Vec::new();
+    let mut pending_hash: Vec<u8> = Vec::new();
+    let mut li: usize = 0;
+    while li < lock_lines.len() {
+        let line = strip_toml_comment(&lock_lines[li]);
+        if line.len() == 0 {
+            li += 1;
+            continue;
+        }
+        if has_triple_quote(&line) {
+            return Err(make_err(b"ERR MalformedLockfile: multi-line TOML triple-quoted strings not permitted\n"));
+        }
+        if line[0] == 91 {
+            if pending_name.len() > 0 && pending_hash.len() > 0 {
+                if let Some(cidx) = find_crate_index(crates, &pending_name) {
+                    crates[cidx].locked_contract_hash = pending_hash.clone();
+                }
+            }
+            pending_name = Vec::new();
+            pending_hash = Vec::new();
+            lock_sec = parse_toml_section(&line);
+            li += 1;
+            continue;
+        }
+        if has_quoted_or_dotted_toml_key(&line) {
+            return Err(make_err(b"ERR MalformedLockfile: quoted or dotted TOML keys not permitted\n"));
+        }
+        if lock_sec == 5 {
+            if find_key_value_start(&line, b"name") < line.len() {
+                let lname = extract_toml_string_value(&line, b"name");
+                if lname.len() == 0 {
+                    return Err(make_err(b"ERR MalformedLockfile: crate name must be a quoted string\n"));
+                }
+                pending_name = lname;
+            }
+            if find_key_value_start(&line, b"contract_hash") < line.len() {
+                let lhash = extract_toml_string_value(&line, b"contract_hash");
+                if lhash.len() == 0 {
+                    return Err(make_err(b"ERR MalformedLockfile: contract_hash must be a quoted string\n"));
+                }
+                pending_hash = lhash;
+            }
+        }
+        li += 1;
+    }
+    if pending_name.len() > 0 && pending_hash.len() > 0 {
+        if let Some(cidx) = find_crate_index(crates, &pending_name) {
+            crates[cidx].locked_contract_hash = pending_hash;
+        }
+    }
+    Ok(())
+}
+
+// Parse a 64-hex SHA-256 toolchain pin (`rattle_toolchain_sha256` or `antt_core_sha256`) from Scales.lock.
+// Scans the entire file so trailing triple quotes, quoted/dotted keys, or duplicate pins fail closed.
+#[total]
+pub fn parse_lockfile_pin_sha256_lines(lines: &[Vec<u8>], key: &[u8]) -> Result<Option<Vec<u8>>, Vec<u8>> {
+    let mut sec: u64 = 0;
+    let mut seen_header = false;
+    let mut found: Option<Vec<u8>> = None;
+    let mut i: usize = 0;
+    while i < lines.len() {
+        let line = strip_toml_comment(&lines[i]);
+        if line.len() == 0 {
+            i += 1;
+            continue;
+        }
+        if has_triple_quote(&line) {
+            return Err(make_err(b"ERR MalformedLockfile: multi-line TOML triple-quoted strings not permitted\n"));
+        }
+        if line[0] == 91 {
+            seen_header = true;
+            sec = parse_toml_section(&line);
+            i += 1;
+            continue;
+        }
+        if has_quoted_or_dotted_toml_key(&line) {
+            return Err(make_err(b"ERR MalformedLockfile: quoted or dotted TOML keys not permitted\n"));
+        }
+        if (!seen_header && sec == 0) || sec == 7 {
+            if find_key_value_start(&line, key) < line.len() {
+                if found.is_some() {
+                    return Err(make_err(b"ERR MalformedLockfile: duplicate toolchain sha256 pin\n"));
+                }
+                let pin = extract_toml_string_value(&line, key);
+                if !is_hex_sha64(&pin) {
+                    return Err(make_err(b"ERR MalformedLockfile: toolchain sha256 pin must be quoted 64-char lowercase hex\n"));
+                }
+                found = Some(pin);
+            }
+        }
+        i += 1;
+    }
+    Ok(found)
+}

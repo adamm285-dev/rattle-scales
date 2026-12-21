@@ -1108,10 +1108,12 @@ def test_v03_wave2_supply_chain_and_wire_regressions(tmp_path: Path) -> None:
     )
 
     repo_root = Path(__file__).resolve().parent.parent
+    manifest_lib = (repo_root / "crates" / "manifest" / "src" / "lib.rt").read_text(encoding="utf-8")
     core_main = (repo_root / "core" / "src" / "main.rt").read_text(encoding="utf-8")
     native_main = (repo_root / "native" / "src" / "main.rt").read_text(encoding="utf-8")
-    assert 'b"[policy]"' in core_main and 'b"[soundness]"' in core_main and 'b"[toolchain]"' in core_main
-    assert 'b"[policy]"' in native_main and 'b"[soundness]"' in native_main
+    assert 'b"[policy]"' in manifest_lib and 'b"[soundness]"' in manifest_lib and 'b"[toolchain]"' in manifest_lib
+    assert "scales_manifest::parse_manifest_lines" in core_main
+    assert "scales_manifest::parse_manifest_lines" in native_main
 
     # 1. Case-variant `scales.toml` and `Buzztail.json` in hostile ZIP rejected
     z_case = tmp_path / "case_manifest.zip"
@@ -1622,7 +1624,7 @@ def test_v03_wave2_diff_mutate_and_mutant_kills(
     # 3. No trait/extern attribute bleed (incl. real native/src/main.rt), cfg_attr, nested fn, pub(crate), &self->&mut self, #[never_panics], // comments in clauses
     repo_root = Path(__file__).resolve().parent.parent
     native_contracts = extract_function_contracts((repo_root / "native" / "src" / "main.rt").read_text(encoding="utf-8"))
-    assert native_contracts["split_lines"].is_unconfined is False
+    assert native_contracts["parse_mem_limit_mb"].is_unconfined is False
 
     trait_bleed_old = "trait _Decoy { #[total] fn _d(); }\n#[total]\npub fn withdraw(x: u64) -> u64 { x }\n"
     trait_bleed_new = "trait _Decoy { #[total] fn _d(); }\npub fn withdraw(x: u64) -> u64 { loop {} }\n"

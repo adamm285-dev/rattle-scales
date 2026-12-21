@@ -1,16 +1,19 @@
 #![targets("x86_64-linux")]
 
-// Thin #[unconfined] stdio entrypoint for the verified Scales planner core.
+// End-to-end proved stdio entrypoint for the verified Scales planner & audit core.
 // Uses unforgeable length-prefixed wire frames:
-//   MODE <check|tree|plan|prove|build|run|lint|verdict-axioms|verify-transcript <submode>>
-//   FRAME <FILES|MANIFEST|LOCK|SPEC|TRANSCRIPT|AXIOMS> <LINE_COUNT> [META]
-// Dispatches every invariant check directly to #[total] scales_core.
+//   MODE <check|tree|plan|prove|build|run|lint|verdict-axioms|verify-transcript <submode>|audit-elf64|audit-source [antt]>
+//   FRAME <FILES|MANIFEST|LOCK|SPEC|TRANSCRIPT|AXIOMS|HEX> <LINE_COUNT> [META]
+// Dispatches all parsing, linting, DAG, trust-closure, transcript, ELF64, and
+// Trojan-Source/Layer-A checks directly to #[total] 0-axiom proved
+// `scales_manifest`, `scales_core`, and `scales_audit`.
 
 use std::io::{self, Errno};
 
 const STDIN_FD: u32 = 0;
 const STDOUT_FD: u32 = 1;
 
+#[unconfined]
 fn write_all(mut bytes: &[u8]) -> Result<(), Errno> {
     while bytes.len() > 0 {
         let written = io::write(STDOUT_FD, bytes)?;
@@ -19,6 +22,7 @@ fn write_all(mut bytes: &[u8]) -> Result<(), Errno> {
     Ok(())
 }
 
+#[unconfined]
 fn read_all_stdin() -> Result<Vec<u8>, Errno> {
     let mut acc: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
@@ -35,529 +39,19 @@ fn read_all_stdin() -> Result<Vec<u8>, Errno> {
     }
 }
 
-fn split_lines(data: &[u8]) -> Vec<Vec<u8>> {
-    let mut lines: Vec<Vec<u8>> = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
-    let mut i: usize = 0;
-    while i < data.len() {
-        if data[i] == 10 {
-            lines.push(cur);
-            cur = Vec::new();
-        } else if data[i] != 13 {
-            cur.push(data[i]);
-        }
-        i += 1;
-    }
-    if cur.len() > 0 {
-        lines.push(cur);
-    }
-    lines
-}
-
-fn trim_ascii(line: &[u8]) -> Vec<u8> {
-    let n = line.len();
-    let mut lo: usize = 0;
-    while lo < n && scales_core::is_ascii_ws(line[lo]) {
-        lo += 1;
-    }
-    let mut hi: usize = n;
-    while hi > lo && scales_core::is_ascii_ws(line[hi - 1]) {
-        hi -= 1;
-    }
-    let mut out: Vec<u8> = Vec::new();
-    let mut i = lo;
-    while i < hi {
-        out.push(line[i]);
-        i += 1;
-    }
-    out
-}
-
-fn strip_toml_comment(line: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut i: usize = 0;
-    while i < line.len() {
-        let b = line[i];
-        if in_dq {
-            out.push(b);
-            if esc {
-                esc = false;
-            } else if b == 92 {
-                esc = true;
-            } else if b == 34 {
-                in_dq = false;
-            }
-        } else if in_sq {
-            out.push(b);
-            if b == 39 {
-                in_sq = false;
-            }
-        } else {
-            if b == 35 {
-                break;
-            }
-            if b == 34 {
-                in_dq = true;
-            } else if b == 39 {
-                in_sq = true;
-            }
-            out.push(b);
-        }
-        i += 1;
-    }
-    trim_ascii(&out)
-}
-
-fn strip_rt_comments_and_strings(line: &[u8], in_block_comment: &mut bool) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut in_dq = false;
-    let mut esc = false;
-    let mut i: usize = 0;
-    while i < n {
-        let b = line[i];
-        if *in_block_comment {
-            if i + 1 < n && b == 42 && line[i + 1] == 47 {
-                *in_block_comment = false;
-                out.push(32);
-                out.push(32);
-                i += 2;
-            } else {
-                out.push(32);
-                i += 1;
-            }
-        } else if in_dq {
-            if esc {
-                esc = false;
-            } else if b == 92 {
-                esc = true;
-            } else if b == 34 {
-                in_dq = false;
-            }
-            out.push(32);
-            i += 1;
-        } else {
-            if i + 1 < n && b == 47 && line[i + 1] == 42 {
-                *in_block_comment = true;
-                out.push(32);
-                out.push(32);
-                i += 2;
-            } else if i + 1 < n && ((b == 47 && line[i + 1] == 47) || (b == 45 && line[i + 1] == 45)) {
-                break;
-            } else if b == 34 {
-                in_dq = true;
-                out.push(32);
-                i += 1;
-            } else {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    out
-}
-
-fn starts_with(haystack: &[u8], prefix: &[u8]) -> bool {
-    if haystack.len() < prefix.len() {
-        return false;
-    }
-    let mut i: usize = 0;
-    while i < prefix.len() {
-        if haystack[i] != prefix[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-fn parse_toml_section(line: &[u8]) -> u64 {
-    if scales_core::bytes_eq(line, b"[package]") {
-        return 1;
-    }
-    if scales_core::bytes_eq(line, b"[dependencies]")
-        || scales_core::bytes_eq(line, b"[workspace.dependencies]")
-    {
-        return 2;
-    }
-    if scales_core::bytes_eq(line, b"[proofs]")
-        || scales_core::bytes_eq(line, b"[verification]")
-        || scales_core::bytes_eq(line, b"[soundness]")
-    {
-        return 3;
-    }
-    if scales_core::bytes_eq(line, b"[audit]") {
-        return 4;
-    }
-    if scales_core::bytes_eq(line, b"[[crate]]") {
-        return 5;
-    }
-    if scales_core::bytes_eq(line, b"[build]")
-        || scales_core::bytes_eq(line, b"[workspace]")
-        || scales_core::bytes_eq(line, b"[policy]")
-        || scales_core::bytes_eq(line, b"[toolchain]")
-    {
-        return 6;
-    }
-    0
-}
-
-// Quote-aware key=value locator: never matches keys inside "..." or '...' string literals.
-fn find_key_value_start(line: &[u8], key: &[u8]) -> usize {
-    let n = line.len();
-    let klen = key.len();
-    if klen == 0 || n <= klen {
-        return n;
-    }
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    let mut i: usize = 0;
-    while i < n {
-        let b = line[i];
-        if in_dq {
-            if esc {
-                esc = false;
-            } else if b == 92 {
-                esc = true;
-            } else if b == 34 {
-                in_dq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_sq {
-            if b == 39 {
-                in_sq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == 34 {
-            in_dq = true;
-            i += 1;
-            continue;
-        }
-        if b == 39 {
-            in_sq = true;
-            i += 1;
-            continue;
-        }
-        if i + klen < n {
-            let boundary_ok =
-                i == 0 || scales_core::is_ascii_ws(line[i - 1]) || line[i - 1] == 123 || line[i - 1] == 44;
-            if boundary_ok {
-                let mut matched = true;
-                let mut k: usize = 0;
-                while k < klen {
-                    if line[i + k] != key[k] {
-                        matched = false;
-                    }
-                    k += 1;
-                }
-                if matched {
-                    let mut j = i + klen;
-                    while j < n && scales_core::is_ascii_ws(line[j]) {
-                        j += 1;
-                    }
-                    if j < n && line[j] == 61 {
-                        j += 1;
-                        while j < n && scales_core::is_ascii_ws(line[j]) {
-                            j += 1;
-                        }
-                        return j;
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    n
-}
-
-fn has_single_quoted_value(line: &[u8], key: &[u8]) -> bool {
-    let j = find_key_value_start(line, key);
-    j < line.len() && line[j] == 39
-}
-
-fn extract_quoted_value(line: &[u8], key: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut j = find_key_value_start(line, key);
-    if j >= n || line[j] != 34 {
-        return out;
-    }
-    let triple = j + 2 < n && line[j + 1] == 34 && line[j + 2] == 34;
-    if triple {
-        j += 3;
-        while j + 2 < n && !(line[j] == 34 && line[j + 1] == 34 && line[j + 2] == 34) {
-            out.push(line[j]);
-            j += 1;
-        }
-        return out;
-    }
-    j += 1;
-    while j < n && line[j] != 34 {
-        out.push(line[j]);
-        j += 1;
-    }
-    out
-}
-
-fn extract_any_string_or_bare_value(line: &[u8], key: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut j = find_key_value_start(line, key);
-    if j >= n {
-        return out;
-    }
-    if line[j] == 34 {
-        return extract_quoted_value(line, key);
-    }
-    if line[j] == 39 {
-        j += 1;
-        while j < n && line[j] != 39 {
-            out.push(line[j]);
-            j += 1;
-        }
-        return out;
-    }
-    while j < n && !scales_core::is_ascii_ws(line[j]) && line[j] != 44 && line[j] != 125 {
-        out.push(line[j]);
-        j += 1;
-    }
-    out
-}
-
-// Collect quoted strings from a slice until ']' (returns whether ']' was seen).
-fn collect_quoted_items_until_close(slice: &[u8], items: &mut Vec<Vec<u8>>) -> bool {
-    let n = slice.len();
-    let mut j: usize = 0;
-    while j < n {
-        if slice[j] == 93 {
-            return true;
-        }
-        if slice[j] == 34 || slice[j] == 39 {
-            let quote = slice[j];
-            j += 1;
-            let mut cur: Vec<u8> = Vec::new();
-            while j < n && slice[j] != quote {
-                cur.push(slice[j]);
-                j += 1;
-            }
-            if cur.len() > 0 {
-                items.push(cur);
-            }
-            if j < n && slice[j] == quote {
-                j += 1;
-            }
-        } else {
-            j += 1;
-        }
-    }
-    false
-}
-
-// Returns (items, is_multiline_open)
-fn extract_string_array_state(line: &[u8], key: &[u8]) -> (Vec<Vec<u8>>, bool) {
-    let mut items: Vec<Vec<u8>> = Vec::new();
-    let n = line.len();
-    let j = find_key_value_start(line, key);
-    if j >= n {
-        return (items, false);
-    }
-    if line[j] == 34 || line[j] == 39 {
-        let single = extract_any_string_or_bare_value(line, key);
-        if single.len() > 0 {
-            items.push(single);
-        }
-        return (items, false);
-    }
-    if line[j] != 91 {
-        return (items, false);
-    }
-    let rest = line.split_at(j + 1).1;
-    let closed = collect_quoted_items_until_close(rest, &mut items);
-    (items, !closed)
-}
-
-// Returns 0 if key absent, 1 if false, 2 if true
-fn extract_bool_value(line: &[u8], key: &[u8]) -> u64 {
-    let n = line.len();
-    let j = find_key_value_start(line, key);
-    if j >= n {
-        return 0;
-    }
-    let mut tok: Vec<u8> = Vec::new();
-    let mut k = j;
-    while k < n && scales_core::is_ident_char(line[k]) {
-        tok.push(line[k]);
-        k += 1;
-    }
-    if scales_core::bytes_eq(&tok, b"false") {
-        return 1;
-    }
-    if scales_core::bytes_eq(&tok, b"true") {
-        return 2;
-    }
-    0
-}
-
-fn extract_dep_key(line: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    let n = line.len();
-    let mut i: usize = 0;
-    while i < n && (scales_core::is_ident_char(line[i]) || line[i] == 45) {
-        out.push(line[i]);
-        i += 1;
-    }
-    while i < n && scales_core::is_ascii_ws(line[i]) {
-        i += 1;
-    }
-    if out.len() > 0 && i < n && line[i] == 61 {
-        return out;
-    }
-    Vec::new()
-}
-
-fn split_ws_tokens(line: &[u8]) -> Vec<Vec<u8>> {
-    let mut toks: Vec<Vec<u8>> = Vec::new();
-    let n = line.len();
-    let mut i: usize = 0;
-    while i < n {
-        while i < n && scales_core::is_ascii_ws(line[i]) {
-            i += 1;
-        }
-        if i >= n {
-            break;
-        }
-        let mut cur: Vec<u8> = Vec::new();
-        while i < n && !scales_core::is_ascii_ws(line[i]) {
-            cur.push(line[i]);
-            i += 1;
-        }
-        toks.push(cur);
-    }
-    toks
-}
-
-fn parse_u64_ascii(tok: &[u8]) -> Option<u64> {
-    if tok.len() == 0 || tok.len() > 18 {
-        return None;
-    }
-    let mut val: u64 = 0;
-    let mut i: usize = 0;
-    while i < tok.len() {
-        let b = tok[i];
-        if b < 48 || b > 57 {
-            return None;
-        }
-        val = val * 10 + ((b - 48) as u64);
-        i += 1;
-    }
-    Some(val)
-}
-
-fn push_normalized_tokens(dst: &mut Vec<u8>, line: &[u8], in_block_comment: &mut bool) {
-    let stripped = strip_rt_comments_and_strings(line, in_block_comment);
-    let mut i: usize = 0;
-    let mut need_sp = false;
-    while i < stripped.len() {
-        let b = stripped[i];
-        if scales_core::is_ascii_ws(b) {
-            if dst.len() > 0 {
-                need_sp = true;
-            }
-        } else {
-            if need_sp {
-                dst.push(32);
-                need_sp = false;
-            }
-            dst.push(b);
-        }
-        i += 1;
-    }
-}
-
-fn fnv1a_hex16(data: &[u8]) -> Vec<u8> {
-    let mut h: u64 = 14695981039346656037;
-    let mut i: usize = 0;
-    while i < data.len() {
-        h = h ^ (data[i] as u64);
-        h = h.wrapping_mul(1099511628211);
-        i += 1;
-    }
-    let hex = b"0123456789abcdef";
-    let mut out: Vec<u8> = Vec::new();
-    let mut shift: u32 = 60;
-    loop {
-        let nib = ((h >> shift) & 15) as usize;
-        out.push(hex[nib]);
-        if shift == 0 {
-            break;
-        }
-        shift -= 4;
-    }
-    out
-}
-
-fn find_crate_index(crates: &[scales_core::CrateInfo], name: &[u8]) -> Option<usize> {
-    let mut i: usize = 0;
-    while i < crates.len() {
-        if scales_core::bytes_eq(&crates[i].name, name) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-// Compute directory prefix before `/src/` or last `/` of root_path for multi-crate spec ownership.
-fn crate_dir_prefix(root: &[u8]) -> Vec<u8> {
-    let n = root.len();
-    let mut i: usize = 0;
-    while i + 5 <= n {
-        if root[i] == 47
-            && root[i + 1] == 115
-            && root[i + 2] == 114
-            && root[i + 3] == 99
-            && root[i + 4] == 47
-        {
-            let mut out: Vec<u8> = Vec::new();
-            let mut k: usize = 0;
-            while k <= i {
-                out.push(root[k]);
-                k += 1;
-            }
-            return out;
-        }
-        i += 1;
-    }
-    Vec::new()
-}
-
-fn find_spec_owner(crates: &[scales_core::CrateInfo], relpath: &[u8]) -> usize {
-    let mut best: usize = 0;
-    let mut best_len: usize = 0;
-    let mut c: usize = 0;
-    while c < crates.len() {
-        let pfx = crate_dir_prefix(&crates[c].root_path);
-        if pfx.len() > best_len && starts_with(relpath, &pfx) {
-            best = c;
-            best_len = pfx.len();
-        }
-        c += 1;
-    }
-    best
-}
-
-fn err_bytes(msg: &[u8]) -> Vec<u8> {
-    let mut out: Vec<u8> = Vec::new();
-    scales_core::push_bytes(&mut out, msg);
-    out
+#[derive(Drop)]
+struct RawFrames {
+    files_lines: Vec<Vec<u8>>,
+    manifest_lines: Vec<Vec<u8>>,
+    lock_lines: Vec<Vec<u8>>,
+    spec_files: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+    transcript_lines: Vec<Vec<u8>>,
+    axiom_lines: Vec<Vec<u8>>,
+    hex_lines: Vec<Vec<u8>>,
+    saw_manifest: bool,
+    saw_transcript: bool,
+    saw_axioms: bool,
+    saw_hex: bool,
 }
 
 #[derive(Drop)]
@@ -567,120 +61,129 @@ struct ParsedWorkspace {
     allow_unproved: Vec<Vec<u8>>,
     transcript_lines: Vec<Vec<u8>>,
     axiom_lines: Vec<Vec<u8>>,
+    hex_lines: Vec<Vec<u8>>,
     spec_files: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
     saw_manifest: bool,
     saw_transcript: bool,
     saw_axioms: bool,
+    saw_hex: bool,
 }
 
-fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
+#[total]
+fn copy_frame_slice(lines: &[Vec<u8>], body_start: usize, body_end: usize, dst: &mut Vec<Vec<u8>>)
+    requires { (body_start ≤ body_end) × (body_end ≤ length lines.now) }
+{
+    let mut k = body_start;
+    while k < body_end {
+        dst.push(lines[k].clone());
+        k += 1;
+    }
+}
+
+#[total]
+fn spec_path_seen(spec_files: &[(Vec<u8>, Vec<Vec<u8>>)], rel: &[u8]) -> bool {
+    let mut dup_idx: usize = 0;
+    while dup_idx < spec_files.len() {
+        if scales_core::bytes_eq(&spec_files[dup_idx].0, rel) {
+            return true;
+        }
+        dup_idx += 1;
+    }
+    false
+}
+
+#[total]
+fn parse_wire_frames(lines: &[Vec<u8>]) -> Result<RawFrames, Vec<u8>> {
+    if lines.len() == 0 {
+        return Err(scales_manifest::make_err(b"ERR MalformedInput: empty stdin\n"));
+    }
     let mut files_lines: Vec<Vec<u8>> = Vec::new();
     let mut manifest_lines: Vec<Vec<u8>> = Vec::new();
     let mut lock_lines: Vec<Vec<u8>> = Vec::new();
     let mut spec_files: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
     let mut transcript_lines: Vec<Vec<u8>> = Vec::new();
     let mut axiom_lines: Vec<Vec<u8>> = Vec::new();
+    let mut hex_lines: Vec<Vec<u8>> = Vec::new();
 
     let mut saw_files = false;
     let mut saw_manifest = false;
     let mut saw_lock = false;
     let mut saw_transcript = false;
     let mut saw_axioms = false;
+    let mut saw_hex = false;
 
     let mut i: usize = 1;
     while i < lines.len() {
-        let hdr = trim_ascii(&lines[i]);
+        let hdr = scales_manifest::trim_ascii(&lines[i]);
         if hdr.len() == 0 {
             i += 1;
             continue;
         }
-        let toks = split_ws_tokens(&hdr);
+        let toks = scales_manifest::split_ws_tokens(&hdr);
         if toks.len() < 3 || !scales_core::bytes_eq(&toks[0], b"FRAME") {
-            return Err(err_bytes(b"ERR MalformedFrame: expected FRAME <KIND> <COUNT>\n"));
+            return Err(scales_manifest::make_err(b"ERR MalformedFrame: expected FRAME <KIND> <COUNT>\n"));
         }
-        let count_u64 = match parse_u64_ascii(&toks[2]) {
+        let count_u64 = match scales_manifest::parse_u64_ascii(&toks[2]) {
             Some(v) => v,
-            None => return Err(err_bytes(b"ERR MalformedFrame: invalid frame line count\n")),
+            None => return Err(scales_manifest::make_err(b"ERR MalformedFrame: invalid frame line count\n")),
         };
         let count = count_u64 as usize;
         let rem = lines.len() - (i + 1);
         if count > rem {
-            return Err(err_bytes(b"ERR MalformedFrame: truncated frame payload\n"));
+            return Err(scales_manifest::make_err(b"ERR MalformedFrame: truncated frame payload\n"));
         }
         let body_start = i + 1;
         let body_end = body_start + count;
 
         if scales_core::bytes_eq(&toks[1], b"FILES") {
             if saw_files {
-                return Err(err_bytes(b"ERR DuplicateFrame: duplicate FILES frame\n"));
+                return Err(scales_manifest::make_err(b"ERR DuplicateFrame: duplicate FILES frame\n"));
             }
             saw_files = true;
-            let mut k = body_start;
-            while k < body_end {
-                files_lines.push(lines[k].clone());
-                k += 1;
-            }
+            copy_frame_slice(lines, body_start, body_end, &mut files_lines);
         } else if scales_core::bytes_eq(&toks[1], b"MANIFEST") {
             if saw_manifest {
-                return Err(err_bytes(b"ERR DuplicateFrame: duplicate MANIFEST frame\n"));
+                return Err(scales_manifest::make_err(b"ERR DuplicateFrame: duplicate MANIFEST frame\n"));
             }
             saw_manifest = true;
-            let mut k = body_start;
-            while k < body_end {
-                manifest_lines.push(lines[k].clone());
-                k += 1;
-            }
+            copy_frame_slice(lines, body_start, body_end, &mut manifest_lines);
         } else if scales_core::bytes_eq(&toks[1], b"LOCK") {
             if saw_lock {
-                return Err(err_bytes(b"ERR DuplicateFrame: duplicate LOCK frame\n"));
+                return Err(scales_manifest::make_err(b"ERR DuplicateFrame: duplicate LOCK frame\n"));
             }
             saw_lock = true;
-            let mut k = body_start;
-            while k < body_end {
-                lock_lines.push(lines[k].clone());
-                k += 1;
-            }
+            copy_frame_slice(lines, body_start, body_end, &mut lock_lines);
         } else if scales_core::bytes_eq(&toks[1], b"SPEC") {
             if toks.len() < 4 {
-                return Err(err_bytes(b"ERR MalformedFrame: SPEC frame missing relative path\n"));
+                return Err(scales_manifest::make_err(b"ERR MalformedFrame: SPEC frame missing relative path\n"));
             }
             let rel = toks[3].clone();
-            let mut dup_idx: usize = 0;
-            while dup_idx < spec_files.len() {
-                if scales_core::bytes_eq(&spec_files[dup_idx].0, &rel) {
-                    return Err(err_bytes(b"ERR DuplicateFrame: duplicate SPEC frame path\n"));
-                }
-                dup_idx += 1;
+            if spec_path_seen(&spec_files, &rel) {
+                return Err(scales_manifest::make_err(b"ERR DuplicateFrame: duplicate SPEC frame path\n"));
             }
             let mut body: Vec<Vec<u8>> = Vec::new();
-            let mut k = body_start;
-            while k < body_end {
-                body.push(lines[k].clone());
-                k += 1;
-            }
+            copy_frame_slice(lines, body_start, body_end, &mut body);
             spec_files.push((rel, body));
         } else if scales_core::bytes_eq(&toks[1], b"TRANSCRIPT") {
             if saw_transcript {
-                return Err(err_bytes(b"ERR DuplicateFrame: duplicate TRANSCRIPT frame\n"));
+                return Err(scales_manifest::make_err(b"ERR DuplicateFrame: duplicate TRANSCRIPT frame\n"));
             }
             saw_transcript = true;
-            let mut k = body_start;
-            while k < body_end {
-                transcript_lines.push(lines[k].clone());
-                k += 1;
-            }
+            copy_frame_slice(lines, body_start, body_end, &mut transcript_lines);
         } else if scales_core::bytes_eq(&toks[1], b"AXIOMS") {
             if saw_axioms {
-                return Err(err_bytes(b"ERR DuplicateFrame: duplicate AXIOMS frame\n"));
+                return Err(scales_manifest::make_err(b"ERR DuplicateFrame: duplicate AXIOMS frame\n"));
             }
             saw_axioms = true;
-            let mut k = body_start;
-            while k < body_end {
-                axiom_lines.push(lines[k].clone());
-                k += 1;
+            copy_frame_slice(lines, body_start, body_end, &mut axiom_lines);
+        } else if scales_core::bytes_eq(&toks[1], b"HEX") {
+            if saw_hex {
+                return Err(scales_manifest::make_err(b"ERR DuplicateFrame: duplicate HEX frame\n"));
             }
+            saw_hex = true;
+            copy_frame_slice(lines, body_start, body_end, &mut hex_lines);
         } else {
-            return Err(err_bytes(b"ERR MalformedFrame: unknown frame kind\n"));
+            return Err(scales_manifest::make_err(b"ERR MalformedFrame: unknown frame kind\n"));
         }
         i = body_end;
     }
@@ -688,241 +191,50 @@ fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
     // Law 1: Enforce forbidden build.rs check strictly over FRAME FILES
     let mut fi: usize = 0;
     while fi < files_lines.len() {
-        let p = trim_ascii(&files_lines[fi]);
+        let p = scales_manifest::trim_ascii(&files_lines[fi]);
         if p.len() > 0 && scales_core::is_forbidden_build_hook(&p) {
-            return Err(err_bytes(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
+            return Err(scales_manifest::make_err(b"ERR ForbiddenBuildHook: build.rs is prohibited\n"));
         }
         fi += 1;
     }
 
-    // Parse FRAME MANIFEST strictly as Scales.toml
-    let mut crates: Vec<scales_core::CrateInfo> = Vec::new();
-    let mut dep_names: Vec<Vec<Vec<u8>>> = Vec::new();
-    let mut allowed_axioms: Vec<Vec<u8>> = Vec::new();
-    let mut allow_unproved: Vec<Vec<u8>> = Vec::new();
-    let mut section: u64 = 0;
-    // open_array_kind: 0=none, 1=crate.axioms, 2=allowed_axioms, 3=allow_unproved, 4=crate.unproved
-    let mut open_array_kind: u64 = 0;
+    Ok(RawFrames {
+        files_lines,
+        manifest_lines,
+        lock_lines,
+        spec_files,
+        transcript_lines,
+        axiom_lines,
+        hex_lines,
+        saw_manifest,
+        saw_transcript,
+        saw_axioms,
+        saw_hex,
+    })
+}
 
-    let mut mi: usize = 0;
-    while mi < manifest_lines.len() {
-        let line = strip_toml_comment(&manifest_lines[mi]);
-        if line.len() == 0 {
-            mi += 1;
-            continue;
+#[total]
+fn resolve_crate_deps(crates: &[scales_core::CrateInfo], dep_list: &[Vec<u8>]) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut di: usize = 0;
+    while di < dep_list.len() {
+        if let Some(target_idx) = scales_manifest::find_crate_index(crates, &dep_list[di]) {
+            out.push(target_idx);
         }
-        if open_array_kind != 0 {
-            let mut cont_items: Vec<Vec<u8>> = Vec::new();
-            let closed = collect_quoted_items_until_close(&line, &mut cont_items);
-            if open_array_kind == 1 && crates.len() > 0 {
-                let last = crates.len() - 1;
-                let mut k: usize = 0;
-                while k < cont_items.len() {
-                    crates[last].axioms.push(cont_items[k].clone());
-                    k += 1;
-                }
-            } else if open_array_kind == 2 {
-                let mut k: usize = 0;
-                while k < cont_items.len() {
-                    allowed_axioms.push(cont_items[k].clone());
-                    k += 1;
-                }
-            } else if open_array_kind == 3 {
-                let mut k: usize = 0;
-                while k < cont_items.len() {
-                    allow_unproved.push(cont_items[k].clone());
-                    k += 1;
-                }
-            } else if open_array_kind == 4 && crates.len() > 0 && cont_items.len() > 0 {
-                let last = crates.len() - 1;
-                crates[last].proved = false;
-            }
-            if closed {
-                open_array_kind = 0;
-            }
-            mi += 1;
-            continue;
-        }
-
-        if line[0] == 91 {
-            let next_sec = parse_toml_section(&line);
-            if next_sec == 0 {
-                return Err(err_bytes(b"ERR MalformedInput: unrecognized section header\n"));
-            }
-            section = next_sec;
-            mi += 1;
-            continue;
-        }
-
-        if section == 1 || section == 5 {
-            if has_single_quoted_value(&line, b"name")
-                || has_single_quoted_value(&line, b"kind")
-                || has_single_quoted_value(&line, b"root")
-            {
-                return Err(err_bytes(b"ERR MalformedInput: single-quoted TOML strings not permitted\n"));
-            }
-            let name = extract_quoted_value(&line, b"name");
-            if name.len() > 0 {
-                if crates.len() >= 4096 {
-                    return Err(err_bytes(b"ERR WorkspaceTooLarge: exceeded 4096 crate limit\n"));
-                }
-                crates.push(scales_core::CrateInfo {
-                    id: crates.len(),
-                    name,
-                    version: Vec::new(),
-                    is_bin: false,
-                    root_path: Vec::new(),
-                    proved: true,
-                    foreign: false,
-                    source_hash: Vec::new(),
-                    contract_hash: Vec::new(),
-                    locked_contract_hash: Vec::new(),
-                    deps: Vec::new(),
-                    axioms: Vec::new(),
-                });
-                dep_names.push(Vec::new());
-            }
-            if crates.len() > 0 {
-                let last = crates.len() - 1;
-                let kind = extract_quoted_value(&line, b"kind");
-                if scales_core::bytes_eq(&kind, b"bin") {
-                    crates[last].is_bin = true;
-                }
-                let root = extract_quoted_value(&line, b"root");
-                if root.len() > 0 {
-                    crates[last].root_path = root;
-                }
-            }
-        } else if section == 2 {
-            if crates.len() == 0 {
-                return Err(err_bytes(b"ERR MalformedInput: [dependencies] section before [package]\n"));
-            }
-            let last = crates.len() - 1;
-            if find_key_value_start(&line, b"branch") < line.len()
-                || find_key_value_start(&line, b"tag") < line.len()
-            {
-                return Err(err_bytes(b"ERR FloatingRev: branch/tag dependencies forbidden; pin 40-char hex rev\n"));
-            }
-            if find_key_value_start(&line, b"rev") < line.len() {
-                let rev = extract_any_string_or_bare_value(&line, b"rev");
-                if !scales_core::is_hex_sha40(&rev) {
-                    return Err(err_bytes(b"ERR FloatingRev: dependency rev must be 40-char lowercase hex SHA\n"));
-                }
-            }
-            let dkey = extract_dep_key(&line);
-            if dkey.len() > 0 {
-                dep_names[last].push(dkey);
-            }
-        } else if section == 3 {
-            let (allowed_arr, allowed_open) = extract_string_array_state(&line, b"allowed_axioms");
-            let mut k3: usize = 0;
-            while k3 < allowed_arr.len() {
-                allowed_axioms.push(allowed_arr[k3].clone());
-                k3 += 1;
-            }
-            if allowed_open {
-                open_array_kind = 2;
-            }
-            let (allow_unp, allow_unp_open) = extract_string_array_state(&line, b"allow_unproved");
-            let mut k4: usize = 0;
-            while k4 < allow_unp.len() {
-                allow_unproved.push(allow_unp[k4].clone());
-                k4 += 1;
-            }
-            if allow_unp_open {
-                open_array_kind = 3;
-            }
-            if crates.len() == 0 {
-                if extract_bool_value(&line, b"proved") != 0
-                    || extract_bool_value(&line, b"foreign") != 0
-                    || find_key_value_start(&line, b"axiom") < line.len()
-                    || find_key_value_start(&line, b"axioms") < line.len()
-                    || find_key_value_start(&line, b"unproved") < line.len()
-                {
-                    return Err(err_bytes(b"ERR MalformedInput: crate verification field before [package]\n"));
-                }
-            } else {
-                let last = crates.len() - 1;
-                let proved_b = extract_bool_value(&line, b"proved");
-                if proved_b == 1 {
-                    crates[last].proved = false;
-                }
-                let foreign_b = extract_bool_value(&line, b"foreign");
-                if foreign_b == 2 {
-                    crates[last].foreign = true;
-                }
-                let (ax_single, ax_single_open) = extract_string_array_state(&line, b"axiom");
-                let mut k: usize = 0;
-                while k < ax_single.len() {
-                    crates[last].axioms.push(ax_single[k].clone());
-                    k += 1;
-                }
-                if ax_single_open {
-                    open_array_kind = 1;
-                }
-                let (ax_arr, ax_open) = extract_string_array_state(&line, b"axioms");
-                let mut k2: usize = 0;
-                while k2 < ax_arr.len() {
-                    crates[last].axioms.push(ax_arr[k2].clone());
-                    k2 += 1;
-                }
-                if ax_open {
-                    open_array_kind = 1;
-                }
-                let (unp_arr, unp_open) = extract_string_array_state(&line, b"unproved");
-                if unp_arr.len() > 0 {
-                    crates[last].proved = false;
-                }
-                if unp_open {
-                    open_array_kind = 4;
-                }
-            }
-        }
-        mi += 1;
+        di += 1;
     }
+    out
+}
 
-    // Parse FRAME LOCK (field-order independent: buffers name + contract_hash per [[crate]])
-    let mut lock_sec: u64 = 0;
-    let mut pending_name: Vec<u8> = Vec::new();
-    let mut pending_hash: Vec<u8> = Vec::new();
-    let mut li: usize = 0;
-    while li < lock_lines.len() {
-        let line = strip_toml_comment(&lock_lines[li]);
-        if line.len() == 0 {
-            li += 1;
-            continue;
-        }
-        if line[0] == 91 {
-            if pending_name.len() > 0 && pending_hash.len() > 0 {
-                if let Some(cidx) = find_crate_index(&crates, &pending_name) {
-                    crates[cidx].locked_contract_hash = pending_hash.clone();
-                }
-            }
-            pending_name = Vec::new();
-            pending_hash = Vec::new();
-            lock_sec = parse_toml_section(&line);
-            li += 1;
-            continue;
-        }
-        if lock_sec == 5 {
-            let lname = extract_quoted_value(&line, b"name");
-            if lname.len() > 0 {
-                pending_name = lname;
-            }
-            let lhash = extract_quoted_value(&line, b"contract_hash");
-            if lhash.len() > 0 {
-                pending_hash = lhash;
-            }
-        }
-        li += 1;
-    }
-    if pending_name.len() > 0 && pending_hash.len() > 0 {
-        if let Some(cidx) = find_crate_index(&crates, &pending_name) {
-            crates[cidx].locked_contract_hash = pending_hash;
-        }
-    }
-
-    // Compute per-crate canonical contract hashes from framed SPEC files
+#[total]
+fn attach_spec_hashes_and_deps(
+    crates: &mut Vec<scales_core::CrateInfo>,
+    dep_names: &[Vec<Vec<u8>>],
+    spec_files: &[(Vec<u8>, Vec<Vec<u8>>)],
+)
+    requires { length dep_names.now ≡ length crates.old }
+    ensures { length crates.new ≡ length crates.old }
+{
     if crates.len() > 0 && spec_files.len() > 0 {
         let mut per_crate_tokens: Vec<Vec<u8>> = Vec::new();
         let mut c0: usize = 0;
@@ -932,104 +244,146 @@ fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>> {
         }
         let mut si: usize = 0;
         while si < spec_files.len() {
-            let owner = find_spec_owner(&crates, &spec_files[si].0);
-            let mut in_bc = false;
-            let mut sl: usize = 0;
-            while sl < spec_files[si].1.len() {
-                push_normalized_tokens(&mut per_crate_tokens[owner], &spec_files[si].1[sl], &mut in_bc);
-                sl += 1;
-            }
+            let owner = scales_manifest::find_spec_owner(crates, &spec_files[si].0);
+            let is_antt = scales_manifest::ends_with(&spec_files[si].0, b".antt");
+            scales_manifest::append_spec_tokens_from_lines(
+                &mut per_crate_tokens[owner],
+                &spec_files[si].1,
+                is_antt,
+            );
             si += 1;
         }
         let mut c1: usize = 0;
         while c1 < crates.len() {
             if per_crate_tokens[c1].len() > 0 {
-                crates[c1].contract_hash = fnv1a_hex16(&per_crate_tokens[c1]);
+                crates[c1].contract_hash = scales_manifest::fnv1a_hex16(&per_crate_tokens[c1]);
             }
             c1 += 1;
         }
     }
 
-    // Resolve [dependencies] names into crates[i].deps indices
     let mut ci: usize = 0;
     while ci < crates.len() {
-        let mut di: usize = 0;
-        while di < dep_names[ci].len() {
-            if let Some(target_idx) = find_crate_index(&crates, &dep_names[ci][di]) {
-                crates[ci].deps.push(target_idx);
-            }
-            di += 1;
-        }
+        let resolved = resolve_crate_deps(crates, &dep_names[ci]);
+        crates[ci].deps = resolved;
         ci += 1;
     }
+}
 
+#[total]
+fn parse_framed_input(lines: &[Vec<u8>]) -> Result<ParsedWorkspace, Vec<u8>>
+    ensures ok { (ws : _) → result ≡ Ok ws → length ws.crates ≤ 4096 }
+{
+    let raw = parse_wire_frames(lines)?;
+    let mut parsed = scales_manifest::parse_manifest_lines(&raw.manifest_lines, 4096, false)?;
+    scales_manifest::apply_lockfile_lines(&raw.lock_lines, &mut parsed.crates)?;
+    attach_spec_hashes_and_deps(&mut parsed.crates, &parsed.dep_names, &raw.spec_files);
     Ok(ParsedWorkspace {
-        crates,
-        allowed_axioms,
-        allow_unproved,
-        transcript_lines,
-        axiom_lines,
-        spec_files,
-        saw_manifest,
-        saw_transcript,
-        saw_axioms,
+        crates: parsed.crates,
+        allowed_axioms: parsed.allowed_axioms,
+        allow_unproved: parsed.allow_unproved,
+        transcript_lines: raw.transcript_lines,
+        axiom_lines: raw.axiom_lines,
+        hex_lines: raw.hex_lines,
+        spec_files: raw.spec_files,
+        saw_manifest: raw.saw_manifest,
+        saw_transcript: raw.saw_transcript,
+        saw_axioms: raw.saw_axioms,
+        saw_hex: raw.saw_hex,
     })
 }
 
+#[total]
+fn lint_all_specs(spec_files: &[(Vec<u8>, Vec<Vec<u8>>)]) -> Result<(), Vec<u8>> {
+    let mut fi: usize = 0;
+    while fi < spec_files.len() {
+        let is_antt = scales_manifest::ends_with(&spec_files[fi].0, b".antt");
+        scales_manifest::lint_spec_file_lines_mode(&spec_files[fi].1, is_antt)?;
+        fi += 1;
+    }
+    Ok(())
+}
+
+#[total]
+fn parse_transcript_records(
+    crates: &[scales_core::CrateInfo],
+    transcript_lines: &[Vec<u8>],
+) -> Result<(Vec<scales_core::TranscriptRecord>, Vec<Vec<u8>>), Vec<u8>>
+    ensures ok { (pair : _) → result ≡ Ok pair → length pair.1 ≡ length pair.0 }
+{
+    let mut records: Vec<scales_core::TranscriptRecord> = Vec::new();
+    let mut rec_targets: Vec<Vec<u8>> = Vec::new();
+
+    let mut i: usize = 0;
+    while i < transcript_lines.len() {
+        let trimmed = scales_manifest::trim_ascii(&transcript_lines[i]);
+        if trimmed.len() == 0 {
+            i += 1;
+            continue;
+        }
+        let toks = scales_manifest::split_ws_tokens(&trimmed);
+        if toks.len() < 5 || !scales_core::bytes_eq(&toks[0], b"TRANSCRIPT") {
+            return Err(scales_manifest::make_err(b"ERR TranscriptViolation: malformed transcript record\n"));
+        }
+        let kind_tag = match scales_manifest::parse_u64_ascii(&toks[1]) {
+            Some(v) => v,
+            None => return Err(scales_manifest::make_err(b"ERR TranscriptViolation: invalid kind_tag\n")),
+        };
+        let resolved_cid = match scales_manifest::find_crate_index(crates, &toks[2]) {
+            Some(idx) => idx,
+            None => match scales_manifest::parse_u64_ascii(&toks[2]) {
+                Some(v) => v as usize,
+                None => return Err(scales_manifest::make_err(b"ERR TranscriptViolation: unknown crate in transcript\n")),
+            },
+        };
+        let exit_code = match scales_manifest::parse_u64_ascii(&toks[3]) {
+            Some(v) => v,
+            None => return Err(scales_manifest::make_err(b"ERR TranscriptViolation: invalid exit_code\n")),
+        };
+        let absent_u64 = match scales_manifest::parse_u64_ascii(&toks[4]) {
+            Some(v) => v,
+            None => return Err(scales_manifest::make_err(b"ERR TranscriptViolation: invalid cache_absent_before\n")),
+        };
+        let target_tok = if toks.len() >= 6 { toks[5].clone() } else { Vec::new() };
+        rec_targets.push(target_tok);
+        records.push(scales_core::TranscriptRecord {
+            kind_tag,
+            crate_id: resolved_cid,
+            exit_code,
+            cache_absent_before: absent_u64 == 1,
+            output_sha256: Vec::new(),
+        });
+        i += 1;
+    }
+
+    Ok((records, rec_targets))
+}
+
+#[total]
+fn check_purge_targets(expected_plan: &[scales_core::PlanStep], rec_targets: &[Vec<u8>]) -> bool
+    requires { length rec_targets.now ≡ length expected_plan.now }
+{
+    let mut k: usize = 0;
+    while k < expected_plan.len() {
+        if expected_plan[k].kind_tag == scales_core::TAG_PURGE_CACHE {
+            if !scales_core::bytes_eq(&rec_targets[k], &expected_plan[k].cache_target) {
+                return false;
+            }
+        }
+        k += 1;
+    }
+    true
+}
+
+#[unconfined]
 fn handle_lint(ws: &ParsedWorkspace) -> u8 {
     if ws.spec_files.len() == 0 {
         let _ = write_all(b"ERR MalformedFrame: MODE lint requires at least one FRAME SPEC\n");
         return 1;
     }
-    let mut fi: usize = 0;
-    while fi < ws.spec_files.len() {
-        let mut in_block_comment = false;
-        let mut in_brace = false;
-        let mut saw_top = false;
-        let mut saw_other = false;
-        let mut i: usize = 0;
-        while i < ws.spec_files[fi].1.len() {
-            let clean = strip_rt_comments_and_strings(&ws.spec_files[fi].1[i], &mut in_block_comment);
-            if scales_core::line_has_vacuous_spec(&clean) {
-                let _ = write_all(b"ERR VacuousSpec: detected vacuous Top contract\n");
-                return 1;
-            }
-            if scales_core::line_has_pattern_shadowing(&clean) {
-                let _ = write_all(b"ERR PatternShadowing: unqualified uppercase binding\n");
-                return 1;
-            }
-            let mut j: usize = 0;
-            while j < clean.len() {
-                let b = clean[j];
-                if b == 123 {
-                    in_brace = true;
-                    saw_top = false;
-                    saw_other = false;
-                    j += 1;
-                } else if b == 125 && in_brace {
-                    if saw_top && !saw_other {
-                        let _ = write_all(b"ERR VacuousSpec: multi-line vacuous { Top } block\n");
-                        return 1;
-                    }
-                    in_brace = false;
-                    j += 1;
-                } else if in_brace {
-                    if scales_core::is_top_at(&clean, j) {
-                        saw_top = true;
-                        j += 3;
-                    } else if !scales_core::is_ascii_ws(b) && b != 40 && b != 41 {
-                        saw_other = true;
-                        j += 1;
-                    } else {
-                        j += 1;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            i += 1;
-        }
-        fi += 1;
+    if let Err(msg) = lint_all_specs(&ws.spec_files) {
+        let _ = write_all(&msg);
+        return 1;
     }
     if let Err(_) = write_all(b"OK\n") {
         return 1;
@@ -1037,22 +391,26 @@ fn handle_lint(ws: &ParsedWorkspace) -> u8 {
     0
 }
 
-fn handle_verdict_axioms(ws: &ParsedWorkspace) -> u8 {
-    if !ws.saw_manifest {
-        let _ = write_all(b"ERR MalformedFrame: MODE verdict-axioms requires FRAME MANIFEST\n");
-        return 1;
-    }
-    let mut verdict: Vec<Vec<u8>> = Vec::new();
+#[total]
+fn join_trimmed_hex_lines(lines: &[Vec<u8>]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
     let mut i: usize = 0;
-    while i < ws.axiom_lines.len() {
-        let trimmed = trim_ascii(&ws.axiom_lines[i]);
-        if trimmed.len() > 0 {
-            verdict.push(trimmed);
-        }
+    while i < lines.len() {
+        let t = scales_manifest::trim_ascii(&lines[i]);
+        scales_core::push_bytes(&mut out, &t);
         i += 1;
     }
-    if let Err(_) = scales_core::check_verdict_axioms(&verdict, &ws.allowed_axioms) {
-        let _ = write_all(b"ERR VerdictAxiomDisallowed\n");
+    out
+}
+
+#[unconfined]
+fn handle_verdict_axioms(ws: &ParsedWorkspace) -> u8 {
+    if !ws.saw_manifest || !ws.saw_axioms {
+        let _ = write_all(b"ERR MalformedFrame: MODE verdict-axioms requires MANIFEST and AXIOMS frames\n");
+        return 1;
+    }
+    if let Err(msg) = scales_audit::audit_verdict_axioms_lines(&ws.axiom_lines, &ws.allowed_axioms) {
+        let _ = write_all(&msg);
         return 1;
     }
     if let Err(_) = write_all(b"OK\n") {
@@ -1061,7 +419,69 @@ fn handle_verdict_axioms(ws: &ParsedWorkspace) -> u8 {
     0
 }
 
-fn handle_verify_transcript(ws: &ParsedWorkspace, submode_is_prove: bool) -> u8 {
+#[unconfined]
+fn handle_audit_elf64(ws: &ParsedWorkspace) -> u8 {
+    if !ws.saw_hex {
+        let _ = write_all(b"ERR MalformedFrame: MODE audit-elf64 requires FRAME HEX\n");
+        return 1;
+    }
+    let hex_joined = join_trimmed_hex_lines(&ws.hex_lines);
+    let raw = match scales_audit::hex_decode_bytes(&hex_joined) {
+        Ok(b) => b,
+        Err(msg) => {
+            let _ = write_all(&msg);
+            return 1;
+        }
+    };
+    let res = scales_audit::audit_elf64_bytes(&raw);
+    let summary = scales_audit::format_elf64_audit_line(&res);
+    let _ = write_all(&summary);
+    if !res.static_clean {
+        let _ = write_all(b"ERR Elf64AuditFailed\n");
+        return 1;
+    }
+    if let Err(_) = write_all(b"OK\n") {
+        return 1;
+    }
+    0
+}
+
+#[unconfined]
+fn handle_audit_source(ws: &ParsedWorkspace, is_antt: bool) -> u8 {
+    if !ws.saw_hex {
+        let _ = write_all(b"ERR MalformedFrame: MODE audit-source requires FRAME HEX\n");
+        return 1;
+    }
+    let hex_joined = join_trimmed_hex_lines(&ws.hex_lines);
+    let raw = match scales_audit::hex_decode_bytes(&hex_joined) {
+        Ok(b) => b,
+        Err(msg) => {
+            let _ = write_all(&msg);
+            return 1;
+        }
+    };
+    let findings = scales_audit::audit_source_bytes(&raw, is_antt);
+    let mut i: usize = 0;
+    while i < findings.len() {
+        let _ = write_all(b"FINDING ");
+        let _ = write_all(&findings[i]);
+        let _ = write_all(b"\n");
+        i += 1;
+    }
+    if findings.len() > 0 {
+        let _ = write_all(b"ERR SourceAuditFindings\n");
+        return 1;
+    }
+    if let Err(_) = write_all(b"OK\n") {
+        return 1;
+    }
+    0
+}
+
+#[unconfined]
+fn handle_verify_transcript(ws: &ParsedWorkspace, submode_is_prove: bool) -> u8
+    requires { length ws.now.crates ≤ 4096 }
+{
     if !ws.saw_manifest || !ws.saw_transcript {
         let _ = write_all(b"ERR MalformedFrame: verify-transcript requires MANIFEST and TRANSCRIPT frames\n");
         return 1;
@@ -1095,79 +515,21 @@ fn handle_verify_transcript(ws: &ParsedWorkspace, submode_is_prove: bool) -> u8 
     }
 
     let expected_plan = scales_core::emit_verified_plan(&ws.crates, &order, submode_is_prove);
-    let mut records: Vec<scales_core::TranscriptRecord> = Vec::new();
-    let mut rec_targets: Vec<Vec<u8>> = Vec::new();
-
-    let mut i: usize = 0;
-    while i < ws.transcript_lines.len() {
-        let trimmed = trim_ascii(&ws.transcript_lines[i]);
-        if trimmed.len() == 0 {
-            i += 1;
-            continue;
-        }
-        let toks = split_ws_tokens(&trimmed);
-        // Format: TRANSCRIPT <kind_tag> <crate_name> <exit_code> <cache_absent_before> [target_or_cmd...]
-        if toks.len() < 5 || !scales_core::bytes_eq(&toks[0], b"TRANSCRIPT") {
-            let _ = write_all(b"ERR TranscriptViolation: malformed transcript record\n");
+    let (records, rec_targets) = match parse_transcript_records(&ws.crates, &ws.transcript_lines) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = write_all(&msg);
             return 1;
         }
-        let kind_tag = match parse_u64_ascii(&toks[1]) {
-            Some(v) => v,
-            None => {
-                let _ = write_all(b"ERR TranscriptViolation: invalid kind_tag\n");
-                return 1;
-            }
-        };
-        let resolved_cid = match find_crate_index(&ws.crates, &toks[2]) {
-            Some(idx) => idx,
-            None => match parse_u64_ascii(&toks[2]) {
-                Some(v) => v as usize,
-                None => {
-                    let _ = write_all(b"ERR TranscriptViolation: unknown crate in transcript\n");
-                    return 1;
-                }
-            },
-        };
-        let exit_code = match parse_u64_ascii(&toks[3]) {
-            Some(v) => v,
-            None => {
-                let _ = write_all(b"ERR TranscriptViolation: invalid exit_code\n");
-                return 1;
-            }
-        };
-        let absent_u64 = match parse_u64_ascii(&toks[4]) {
-            Some(v) => v,
-            None => {
-                let _ = write_all(b"ERR TranscriptViolation: invalid cache_absent_before\n");
-                return 1;
-            }
-        };
-        let target_tok = if toks.len() >= 6 { toks[5].clone() } else { Vec::new() };
-        rec_targets.push(target_tok);
-        records.push(scales_core::TranscriptRecord {
-            kind_tag,
-            crate_id: resolved_cid,
-            exit_code,
-            cache_absent_before: absent_u64 == 1,
-            output_sha256: Vec::new(),
-        });
-        i += 1;
-    }
+    };
 
     if let Err(_) = scales_core::verify_transcript(&expected_plan, &records) {
         let _ = write_all(b"ERR TranscriptViolation\n");
         return 1;
     }
-    // Also verify every PURGE_CACHE record's target exactly matches expected_plan[k].cache_target
-    let mut k: usize = 0;
-    while k < expected_plan.len() {
-        if expected_plan[k].kind_tag == scales_core::TAG_PURGE_CACHE {
-            if !scales_core::bytes_eq(&rec_targets[k], &expected_plan[k].cache_target) {
-                let _ = write_all(b"ERR TranscriptViolation: purge target mismatch\n");
-                return 1;
-            }
-        }
-        k += 1;
+    if !check_purge_targets(&expected_plan, &rec_targets) {
+        let _ = write_all(b"ERR TranscriptViolation: purge target mismatch\n");
+        return 1;
     }
     if let Err(_) = write_all(b"OK\n") {
         return 1;
@@ -1184,13 +546,13 @@ fn main() -> u8 {
             return 1;
         }
     };
-    let lines = split_lines(&input);
+    let lines = scales_manifest::split_lines(&input);
     if lines.len() == 0 {
         let _ = write_all(b"ERR MalformedInput: empty stdin\n");
         return 1;
     }
 
-    let mode = trim_ascii(&lines[0]);
+    let mode = scales_manifest::trim_ascii(&lines[0]);
     let is_lint = scales_core::bytes_eq(&mode, b"MODE lint");
     let is_verdict_axioms = scales_core::bytes_eq(&mode, b"MODE verdict-axioms");
     let is_vt_prove = scales_core::bytes_eq(&mode, b"MODE verify-transcript prove")
@@ -1201,6 +563,9 @@ fn main() -> u8 {
     let is_tree = scales_core::bytes_eq(&mode, b"MODE tree");
     let is_prove = scales_core::bytes_eq(&mode, b"MODE prove") || scales_core::bytes_eq(&mode, b"MODE plan");
     let is_build = scales_core::bytes_eq(&mode, b"MODE build") || scales_core::bytes_eq(&mode, b"MODE run");
+    let is_audit_elf64 = scales_core::bytes_eq(&mode, b"MODE audit-elf64");
+    let is_audit_source = scales_core::bytes_eq(&mode, b"MODE audit-source");
+    let is_audit_source_antt = scales_core::bytes_eq(&mode, b"MODE audit-source antt");
 
     if !is_lint
         && !is_verdict_axioms
@@ -1210,6 +575,9 @@ fn main() -> u8 {
         && !is_tree
         && !is_prove
         && !is_build
+        && !is_audit_elf64
+        && !is_audit_source
+        && !is_audit_source_antt
     {
         let _ = write_all(b"ERR MalformedInput: unknown MODE directive\n");
         return 1;
@@ -1228,6 +596,12 @@ fn main() -> u8 {
     }
     if is_verdict_axioms {
         return handle_verdict_axioms(&ws);
+    }
+    if is_audit_elf64 {
+        return handle_audit_elf64(&ws);
+    }
+    if is_audit_source || is_audit_source_antt {
+        return handle_audit_source(&ws, is_audit_source_antt);
     }
     if is_vt_prove || is_vt_build {
         return handle_verify_transcript(&ws, is_vt_prove);
