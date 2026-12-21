@@ -107,6 +107,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Verify pinned official Rattle compiler SHA-256 and prove all 4 crates
+        shell: bash
         run: |
           set -euo pipefail
           echo "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  /opt/rattle/bin/rattle" | sha256sum -c -
