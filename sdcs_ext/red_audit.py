@@ -120,45 +120,55 @@ def build_cold_audit_packet(
     }
 
 
+def _sarif_artifact_uri(spec_path: str) -> str:
+    """Return a repo-relative, RFC 3986 percent-encoded URI-reference for SARIF artifactLocation.uri."""
+    from pathlib import Path
+
+    p = Path(spec_path)
+    try:
+        rel = p.resolve().relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        rel = p.name
+    return urllib.parse.quote(rel, safe="/")
+
+
+def _sarif_rule_id(text: str, default: str) -> str:
+    head = text.split(":", 1)[0].strip()
+    tokens = head.split()
+    return tokens[0] if tokens else default
+
+
 def format_sarif_report(packet: dict[str, Any], spec_path: str) -> dict[str, Any]:
     """Emit SARIF 2.1.0 JSON for GitHub Code Scanning from Layer A and Layer B findings."""
     results: list[dict[str, Any]] = []
-    line_re = re.compile(r"\bline\s+(\d+)\b")
+    line_re = re.compile(r"\bline\s+([1-9]\d*)\b")
+    uri = _sarif_artifact_uri(spec_path)
     for finding in packet.get("layer_a_findings", []):
-        rule_id = finding.split(":", 1)[0].split()[0] if finding else "SCALES_LAYER_A"
-        m = line_re.search(finding)
-        region: dict[str, Any] = {"startLine": int(m.group(1))} if m else {"startLine": 1}
+        rule_id = _sarif_rule_id(finding, "SCALES_LAYER_A")
+        phys: dict[str, Any] = {"artifactLocation": {"uri": uri}}
+        if m := line_re.search(finding):
+            phys["region"] = {"startLine": int(m.group(1))}
         results.append(
             {
                 "ruleId": rule_id,
                 "level": "error",
                 "message": {"text": finding},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": spec_path.replace("\\", "/")},
-                            "region": region,
-                        }
-                    }
-                ],
+                "locations": [{"physicalLocation": phys}],
             }
         )
     for mutant in packet.get("surviving_mutants", []):
-        m = line_re.search(mutant)
-        region = {"startLine": int(m.group(1))} if m else {"startLine": 1}
+        is_baseline = mutant.startswith("BASELINE_FAILED")
+        rule_id = "MUTATION_BASELINE_FAILED" if is_baseline else "SURVIVING_MUTANT"
+        level = "error" if is_baseline else "warning"
+        phys = {"artifactLocation": {"uri": uri}}
+        if m := line_re.search(mutant):
+            phys["region"] = {"startLine": int(m.group(1))}
         results.append(
             {
-                "ruleId": "SURVIVING_MUTANT",
-                "level": "warning",
+                "ruleId": rule_id,
+                "level": level,
                 "message": {"text": mutant},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": spec_path.replace("\\", "/")},
-                            "region": region,
-                        }
-                    }
-                ],
+                "locations": [{"physicalLocation": phys}],
             }
         )
     return {

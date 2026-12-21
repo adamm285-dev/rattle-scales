@@ -619,6 +619,9 @@ def main(argv: list[str] | None = None) -> int:
         layer_a_findings=layer_a_findings,
         surviving_mutants=surviving_mutants,
     )
+    if args.sarif and (args.ci_endpoint or args.pr_table):
+        print("scales audit: --sarif cannot be combined with --ci-endpoint or --pr-table", file=sys.stderr)
+        return 2
     if args.agent:
         packet["agent_compact"] = True
     if args.ci_endpoint:

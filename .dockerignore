@@ -1,0 +1,15 @@
+.git
+.sdcs
+.pytest_cache
+__pycache__
+*.pyc
+*.egg-info
+build/
+dist/
+dist_ci/
+logs/
+sessions/
+prompts/
+notebooklm_local/
+state.md
+AGENTS.md

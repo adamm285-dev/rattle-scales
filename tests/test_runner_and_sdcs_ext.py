@@ -415,7 +415,13 @@ def test_scales_audit_sarif_output(tmp_path: Path, capsys) -> None:
     assert sarif["version"] == "2.1.0"
     assert sarif["runs"][0]["tool"]["driver"]["name"] == "rattle-scales"
     assert len(sarif["runs"][0]["results"]) >= 1
-    assert sarif["runs"][0]["results"][0]["ruleId"] == "VACUOUS_SPEC"
+    first = sarif["runs"][0]["results"][0]
+    assert first["ruleId"] == "VACUOUS_SPEC"
+    uri = first["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+    assert ":" not in uri and uri.endswith("vacuous.rt")
+    assert first["locations"][0]["physicalLocation"]["region"]["startLine"] == 4
+    # --sarif cannot be combined with --ci-endpoint
+    assert audit_main(["--sarif", "--ci-endpoint", "http://127.0.0.1:11434/v1", "--spec", str(bad)]) == 2
 
 
 def test_ci_endpoint_rejects_non_http_schemes() -> None:

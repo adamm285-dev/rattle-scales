@@ -1,12 +1,17 @@
-# Zero-trust reproducible verification container for rattle-scales.
+# Reproducible verification container for rattle-scales.
 # Builds official anthropics/rattle and antt-core from source at a pinned commit SHA
-# (zero prebuilt binaries) and runs scripts/verify_all_proofs.sh from zero cache.
+# and runs scripts/verify_all_proofs.sh from zero cache.
+# Requires >= 32 GB RAM for the official anthropics/rattle bootstrap.
 #
 # Usage:
-#   docker build -f Dockerfile.verify .
-FROM --platform=linux/amd64 ubuntu:24.04
+#   docker build --no-cache --progress=plain -f Dockerfile.verify .
+FROM ubuntu:24.04
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ARG RATTLE_REV=3237c1496bb7566637d2bacf51c67d8c984d4e56
+ARG BAZELISK_VERSION=v1.26.0
+ARG RUST_TOOLCHAIN=1.86.0
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PATH="/root/.cargo/bin:${PATH}"
 
@@ -19,23 +24,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     make \
     pkg-config \
     python3 \
-    time \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Bazelisk as /usr/local/bin/bazel and Rustup + musl target
-RUN curl -fsSL https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64 \
+# Install pinned Bazelisk and pinned Rust toolchain (x86_64-unknown-linux-musl needed by rattle bootstrap.sh)
+RUN curl -fsSL "https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-linux-amd64" \
       -o /usr/local/bin/bazel \
     && chmod +x /usr/local/bin/bazel \
-    && curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+    && curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
     && rustup target add x86_64-unknown-linux-musl
 
 # Clone and bootstrap official anthropics/rattle at pinned commit SHA
-RUN set -euo pipefail; \
-    git clone https://github.com/anthropics/rattle.git /opt/rattle; \
-    git -C /opt/rattle checkout --detach "${RATTLE_REV}"; \
-    test "$(git -C /opt/rattle rev-parse HEAD)" = "${RATTLE_REV}"; \
-    cd /opt/rattle && ./bootstrap.sh > /opt/rattle/bootstrap.log 2>&1; \
-    cargo build --release -p antt-core --manifest-path /opt/rattle/antt/Cargo.toml
+RUN git clone https://github.com/anthropics/rattle.git /opt/rattle \
+    && git -C /opt/rattle checkout --detach "${RATTLE_REV}" \
+    && test "$(git -C /opt/rattle rev-parse HEAD)" = "${RATTLE_REV}" \
+    && (cd /opt/rattle && ./bootstrap.sh > /opt/rattle/bootstrap.log 2>&1 || { tail -n 100 /opt/rattle/bootstrap.log >&2; exit 1; }) \
+    && cargo build --release -p antt-core --manifest-path /opt/rattle/antt/Cargo.toml
 
 WORKDIR /work
 COPY . /work
