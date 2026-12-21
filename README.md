@@ -10,6 +10,7 @@
 
 # Scales (`rattle-scales`)
 
+[![CI](https://github.com/adamm285-dev/rattle-scales/actions/workflows/ci.yml/badge.svg)](https://github.com/adamm285-dev/rattle-scales/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/rattle-scales?color=22c55e&label=PyPI)](https://pypi.org/project/rattle-scales/)
 [![Release](https://img.shields.io/github/v/release/adamm285-dev/rattle-scales?label=GitHub%20Release)](https://github.com/adamm285-dev/rattle-scales/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/adamm285-dev/rattle-scales/blob/main/LICENSE)
