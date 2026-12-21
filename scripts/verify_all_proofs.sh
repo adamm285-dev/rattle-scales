@@ -37,11 +37,11 @@ else
   LOGIC_TREE="$WORK_DIR/logic_tree"
   mkdir -p "$LOGIC_TREE"
   for d in "$RATTLE_SRC/rattle/logic"/*; do
-    [ -d "$d" ] && ln -s "$d" "$LOGIC_TREE/$(basename "$d")"
+    [ -d "$d" ] && ln -sfn "$d" "$LOGIC_TREE/$(basename "$d")"
   done
   CALL_TABLE_DIR=$(find "$RATTLE_SRC/rattle" "${HOME}/.cache/bazel" -maxdepth 6 -type d -name "src" -path "*call_table*" 2>/dev/null | sort | head -n 1 || true)
-  if [ -n "$CALL_TABLE_DIR" ] && [ ! -e "$LOGIC_TREE/RattleCallTable" ]; then
-    ln -s "$CALL_TABLE_DIR" "$LOGIC_TREE/RattleCallTable"
+  if [ -n "$CALL_TABLE_DIR" ]; then
+    ln -sfn "$CALL_TABLE_DIR" "$LOGIC_TREE/RattleCallTable"
   fi
 fi
 

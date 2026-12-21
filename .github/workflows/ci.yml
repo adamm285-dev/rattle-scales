@@ -74,7 +74,11 @@ jobs:
               if msg := check_header(str(p), head):
                   violations.append(msg)
 
-          for whl in Path("dist_ci").glob("*.whl"):
+          wheels = list(Path("dist_ci").glob("*.whl"))
+          if not wheels:
+              print("ERROR: no wheel produced in dist_ci", file=sys.stderr)
+              sys.exit(1)
+          for whl in wheels:
               with zipfile.ZipFile(whl) as zf:
                   for info in zf.infolist():
                       if info.is_dir():

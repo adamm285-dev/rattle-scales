@@ -46,7 +46,7 @@ jobs:
             exit 1
           fi
           cargo build --release -p antt-core --manifest-path "$RATTLE_SRC/antt/Cargo.toml"
-          RATTLE_SRC="$RATTLE_SRC" ./scripts/verify_all_proofs.sh | tee verify-proofs.log
+          RATTLE_SRC="$RATTLE_SRC" ./scripts/verify_all_proofs.sh 2>&1 | tee verify-proofs.log
 
       - name: Upload verification log
         if: always()
