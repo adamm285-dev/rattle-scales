@@ -538,6 +538,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="gemma4-26b:latest")
     parser.add_argument("--spec", type=Path, help="Path to .rt, .rs, or .antt file to audit")
     args = parser.parse_args(argv)
+    if args.sarif and (args.ci_endpoint or args.pr_table or args.as_json or args.agent):
+        print("scales audit: --sarif cannot be combined with --ci-endpoint, --pr-table, --json, or --agent", file=sys.stderr)
+        return 2
 
     if args.distill_log:
         if not args.distill_log.is_file():
@@ -619,9 +622,6 @@ def main(argv: list[str] | None = None) -> int:
         layer_a_findings=layer_a_findings,
         surviving_mutants=surviving_mutants,
     )
-    if args.sarif and (args.ci_endpoint or args.pr_table):
-        print("scales audit: --sarif cannot be combined with --ci-endpoint or --pr-table", file=sys.stderr)
-        return 2
     if args.agent:
         packet["agent_compact"] = True
     if args.ci_endpoint:

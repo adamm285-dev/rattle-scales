@@ -1,8 +1,10 @@
 .git
 .sdcs
+.claude
+.ruff_cache
 .pytest_cache
-__pycache__
-*.pyc
+**/__pycache__
+**/*.pyc
 *.egg-info
 build/
 dist/
@@ -13,3 +15,4 @@ prompts/
 notebooklm_local/
 state.md
 AGENTS.md
+NEW_SESSION_PROMPT.md
