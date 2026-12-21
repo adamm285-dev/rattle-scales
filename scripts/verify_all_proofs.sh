@@ -30,19 +30,69 @@ echo "RATTLE_SRC=$RATTLE_SRC"
 git -C "$RATTLE_SRC" rev-parse HEAD 2>/dev/null | sed 's/^/RATTLE_GIT_HEAD=/' || true
 sha256sum "$R" "$AC"
 
-# Auto-derive the logic tree from RATTLE_SRC if RATTLE_LOGIC_TREE is not provided.
+# Auto-derive the exact .antt-only logic tree from RATTLE_SRC + logic.hashes if RATTLE_LOGIC_TREE is not provided.
 if [ -n "${RATTLE_LOGIC_TREE:-}" ] && [ -d "$RATTLE_LOGIC_TREE" ]; then
   LOGIC_TREE="$RATTLE_LOGIC_TREE"
 else
   LOGIC_TREE="$WORK_DIR/logic_tree"
   mkdir -p "$LOGIC_TREE"
-  for d in "$RATTLE_SRC/rattle/logic"/*; do
-    [ -d "$d" ] && ln -sfn "$d" "$LOGIC_TREE/$(basename "$d")"
-  done
-  CALL_TABLE_DIR=$(find "$RATTLE_SRC/rattle" "${HOME}/.cache/bazel" -maxdepth 6 -type d -name "src" -path "*call_table*" 2>/dev/null | sort | head -n 1 || true)
-  if [ -n "$CALL_TABLE_DIR" ]; then
-    ln -sfn "$CALL_TABLE_DIR" "$LOGIC_TREE/RattleCallTable"
-  fi
+  python3 - "$RATTLE_SRC" "$B" "$LOGIC_TREE" <<'PY'
+import os, re, sys
+from pathlib import Path
+
+rattle_src, bazel_bin, out_tree = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+libs: dict[str, list[str]] = {}
+for hname in ("logic.hashes", "linux_logic.hashes"):
+    hp = bazel_bin / "bazel" / hname
+    if not hp.is_file():
+        continue
+    for line in hp.read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if len(parts) >= 3:
+            libs[parts[0]] = parts[2:]
+
+# Candidate source roots for each library inside official anthropics/rattle
+search_roots = [
+    rattle_src / "antt",
+    rattle_src / "rattle",
+    rattle_src / "x86-model",
+]
+bazel_cache = Path.home() / ".cache" / "bazel"
+if bazel_cache.is_dir():
+    for ct in sorted(bazel_cache.glob("**/+call_table+call_table/src")):
+        search_roots.append(ct.parent)
+        break
+
+# Index all directories containing Lib.antt or first file of a library
+dir_index: list[Path] = []
+for root in search_roots:
+    if not root.is_dir():
+        continue
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in (".git", "target", "bazel-bin", "bazel-out", "bazel-testlogs")]
+        if any(f.endswith(".antt") for f in fns):
+            dir_index.append(Path(dp))
+
+for lib_name, files in libs.items():
+    cands = [c for c in dir_index if all((c / rel).is_file() for rel in files)]
+    tokens = [t.lower() for t in re.findall(r"[A-Z][a-z0-9]*|[a-z0-9]+", lib_name)]
+    def _score(c: Path) -> tuple[int, int]:
+        parts = [p.lower() for p in c.parts]
+        hits = sum(1 for t in tokens if t in parts or any(t in p for p in parts))
+        exact = 1 if lib_name.lower() in parts else 0
+        return (exact, hits)
+    matched_root = max(cands, key=_score) if cands else None
+    if matched_root is None:
+        print(f"ERROR: could not locate source root for logic library {lib_name!r}", file=sys.stderr)
+        sys.exit(1)
+    dst_lib = out_tree / lib_name
+    for rel in files:
+        dst = dst_lib / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        dst.symlink_to(matched_root / rel)
+PY
 fi
 
 for req in "$B/bazel/logic.hashes" "$B/bazel/linux_logic.hashes" "$B/bazel/checked_linux_logic"; do
@@ -81,7 +131,7 @@ VL="$WORK_DIR/vault_ledger"
 mkdir -p "$VL"
 "$R" interface --crate-name vault_ledger "$REPO_ROOT/examples/scales_showcase/vault_ledger/src/lib.rt" "${STD_IF[@]}" --output "$VL/vl.rti" --codegen-output "$VL/vl.rtc"
 "$R" bodies --crate-name vault_ledger "$REPO_ROOT/examples/scales_showcase/vault_ledger/src/lib.rt" "${STD_IF[@]}" --output "$VL/vl.rtb"
-"$R" contracts --crate-name vault_ledger "$REPO_ROOT/examples/scales_showcase/vault_ledger/src/lib.rt" "${LOGIC_ARGS[@]}" "${STD_CT[@]}" --antt Lib.antt="$REPO_ROOT/examples/scales_showcase/vault_ledger/specs/Lib.antt" --untracked --output "$VL/vl.contracts"
+"$R" contracts --crate-name vault_ledger "$REPO_ROOT/examples/scales_showcase/vault_ledger/src/lib.rt" "${LOGIC_ARGS[@]}" "${STD_CT[@]}" --untracked --output "$VL/vl.contracts"
 "$R" theorem --crate-name vault_ledger "$REPO_ROOT/examples/scales_showcase/vault_ledger/src/lib.rt" --contracts "$VL/vl.contracts" "${LOGIC_ARGS[@]}" "${STD_CT[@]}" --antt Lib.antt="$REPO_ROOT/examples/scales_showcase/vault_ledger/proofs/Lib.antt" --antt Invariants.antt="$REPO_ROOT/examples/scales_showcase/vault_ledger/proofs/Invariants.antt" --antt MulDiv.antt="$REPO_ROOT/examples/scales_showcase/vault_ledger/proofs/MulDiv.antt" --output "$VL/vl.theorem"
 "$R" typing --crate-name vault_ledger "$VL/vl.theorem" --contracts "$VL/vl.contracts" "${STD_TY_CT[@]}" "${LOGIC_ARGS[@]}" --output "$VL/vl.typing"
 
