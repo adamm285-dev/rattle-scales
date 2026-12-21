@@ -8,9 +8,12 @@ on:
         required: false
         default: "3237c1496bb7566637d2bacf51c67d8c984d4e56"
       runner:
-        description: "Runner label (requires >= 32 GB RAM for official Rattle bootstrap)"
+        description: "GitHub-hosted larger runner label (requires >= 32 GB RAM)"
         required: false
-        default: "self-hosted"
+        default: "ubuntu-latest"
+
+permissions:
+  contents: read
 
 jobs:
   verify-proofs:
@@ -19,26 +22,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate pinned Rattle commit SHA and build/verify official toolchain
+      - name: Validate pinned Rattle commit SHA and verify all 4 crates from official source
         env:
           RATTLE_REV: ${{ inputs.rattle_rev }}
-          RATTLE_SRC: /tmp/official-rattle
         run: |
           set -euo pipefail
           if ! printf '%s' "$RATTLE_REV" | grep -Eq '^[0-9a-f]{40}$'; then
             echo "ERROR: rattle_rev must be a 40-char lowercase hex SHA, got: $RATTLE_REV" >&2
             exit 1
           fi
-          if [ ! -x "$RATTLE_SRC/rattle/build/rattle" ] || [ ! -x "$RATTLE_SRC/antt/target/release/antt-core" ]; then
-            rm -rf "$RATTLE_SRC"
-            git clone https://github.com/anthropics/rattle.git "$RATTLE_SRC"
-            git -C "$RATTLE_SRC" checkout --detach "$RATTLE_REV"
-            if ! (cd "$RATTLE_SRC" && ./bootstrap.sh > bootstrap.log 2>&1); then
-              echo "=== bootstrap.sh failed; last 100 lines ===" >&2
-              tail -n 100 "$RATTLE_SRC/bootstrap.log" >&2 || true
-              exit 1
-            fi
-            cargo build --release -p antt-core --manifest-path "$RATTLE_SRC/antt/Cargo.toml"
+          RATTLE_SRC="$(mktemp -d /tmp/official-rattle-XXXXXX)"
+          trap 'rm -rf "$RATTLE_SRC"' EXIT
+          git clone https://github.com/anthropics/rattle.git "$RATTLE_SRC"
+          git -C "$RATTLE_SRC" checkout --detach "$RATTLE_REV"
+          ACTUAL_HEAD="$(git -C "$RATTLE_SRC" rev-parse HEAD)"
+          if [ "$ACTUAL_HEAD" != "$RATTLE_REV" ]; then
+            echo "ERROR: checked out $ACTUAL_HEAD != $RATTLE_REV" >&2
+            exit 1
           fi
-          chmod +x scripts/verify_all_proofs.sh
-          RATTLE_SRC="$RATTLE_SRC" ./scripts/verify_all_proofs.sh
+          if ! (cd "$RATTLE_SRC" && ./bootstrap.sh > bootstrap.log 2>&1); then
+            echo "=== bootstrap.sh failed; last 100 lines ===" >&2
+            tail -n 100 "$RATTLE_SRC/bootstrap.log" >&2 || true
+            exit 1
+          fi
+          cargo build --release -p antt-core --manifest-path "$RATTLE_SRC/antt/Cargo.toml"
+          RATTLE_SRC="$RATTLE_SRC" ./scripts/verify_all_proofs.sh | tee verify-proofs.log
+
+      - name: Upload verification log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-proofs-log
+          path: verify-proofs.log
+          if-no-files-found: ignore

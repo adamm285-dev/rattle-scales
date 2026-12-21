@@ -59,7 +59,7 @@ Zero-Python prebuilt Linux x86-64 verdict binaries (`scales-core-linux-x86_64` w
 ### Independent Proof Verification & CI
 
 - **1-Command Zero-Cache Reproducer:** Run `./scripts/verify_all_proofs.sh` (pointing `RATTLE_SRC` at an official [anthropics/rattle](https://github.com/anthropics/rattle) checkout, pinned at `3237c1496bb7566637d2bacf51c67d8c984d4e56`) to independently verify the 4 core/showcase crates (`vault_ledger`, `bridge_codec`, `trace_cli`, `scales_core`) across `rattle contracts`, `rattle theorem`, `rattle typing`, `rattle verdict`, and `antt-core --kernel both` with `0` crate axioms.
-- **GitHub Actions CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `pytest` and scans `git ls-files` for ELF/Mach-O/binary artifacts on every push/PR; [.github/workflows/verify-proofs.yml](.github/workflows/verify-proofs.yml) provides a manual (`workflow_dispatch`) proof-verification job against pinned official `anthropics/rattle` for `>= 32 GB` / self-hosted Linux runners.
+- **GitHub Actions CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `pytest`, builds the PyPI wheel, and scans both `git ls-files` and the built wheel for compiled binaries (ELF/PE/Mach-O/WASM/ar/extensions) on every push/PR; [.github/workflows/verify-proofs.yml](.github/workflows/verify-proofs.yml) provides a fresh-clone `workflow_dispatch` proof-verification job against pinned official `anthropics/rattle` (for `>= 32 GB` GitHub-hosted runners) and uploads `verify-proofs.log`.
 
 ```bash
 # Download and verify standalone Linux x86-64 binaries from the latest release

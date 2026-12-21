@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -16,39 +19,78 @@ jobs:
       - name: Install package and test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e . pytest
+          pip install -e . pytest build
       - name: Run pytest suite
         run: pytest -q
-      - name: Verify zero prebuilt binaries in git repo (ELF / PE / Mach-O / extensions)
+      - name: Verify zero compiled binaries in repo and built PyPI wheel
         run: |
+          python -m build --wheel --outdir dist_ci
           python - <<'PY'
-          import subprocess, sys
+          import subprocess, sys, zipfile
           from pathlib import Path
 
-          BAD_EXTS = {".so", ".dll", ".exe", ".rto", ".dylib", ".a"}
+          BAD_EXTS = {".so", ".dll", ".exe", ".rto", ".dylib", ".a", ".o", ".obj", ".pyd", ".pyc"}
           ELF_MAGIC = b"\x7fELF"
-          MACHO_MAGICS = {b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe"}
+          PE_MAGIC = b"MZ"
+          WASM_MAGIC = b"\x00asm"
+          AR_MAGIC = b"!<arch>\n"
+          ZIP_MAGIC = b"PK\x03\x04"
+          MACHO_MAGICS = {
+              b"\xfe\xed\xfa\xce",
+              b"\xce\xfa\xed\xfe",
+              b"\xfe\xed\xfa\xcf",
+              b"\xcf\xfa\xed\xfe",
+              b"\xca\xfe\xba\xbe",
+              b"\xbe\xba\xfe\xca",
+          }
 
-          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          def check_header(name: str, head: bytes) -> str | None:
+              if head.startswith(ELF_MAGIC):
+                  return f"{name} (ELF binary)"
+              if head.startswith(PE_MAGIC):
+                  return f"{name} (PE/MZ binary)"
+              if head.startswith(WASM_MAGIC):
+                  return f"{name} (WASM binary)"
+              if head.startswith(AR_MAGIC):
+                  return f"{name} (ar archive)"
+              if head.startswith(ZIP_MAGIC):
+                  return f"{name} (ZIP/wheel archive)"
+              if head[:4] in MACHO_MAGICS:
+                  return f"{name} (Mach-O binary)"
+              return None
+
           violations = []
-          for raw in files:
+          for raw in subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0"):
               if not raw:
                   continue
-              p = Path(raw.decode("utf-8"))
+              p = Path(raw.decode("utf-8", errors="surrogateescape"))
               if not p.is_file() or p.is_symlink():
                   continue
               if p.suffix.lower() in BAD_EXTS:
                   violations.append(f"{p} (forbidden extension)")
                   continue
-              head = p.read_bytes()[:4]
-              if head == ELF_MAGIC:
-                  violations.append(f"{p} (ELF binary)")
-              elif head in MACHO_MAGICS:
-                  violations.append(f"{p} (Mach-O binary)")
+              with open(p, "rb") as f:
+                  head = f.read(8)
+              if msg := check_header(str(p), head):
+                  violations.append(msg)
+
+          for whl in Path("dist_ci").glob("*.whl"):
+              with zipfile.ZipFile(whl) as zf:
+                  for info in zf.infolist():
+                      if info.is_dir():
+                          continue
+                      if Path(info.filename).suffix.lower() in BAD_EXTS:
+                          violations.append(f"wheel:{info.filename} (forbidden extension)")
+                          continue
+                      with zf.open(info) as f:
+                          head = f.read(8)
+                      if msg := check_header(f"wheel:{info.filename}", head):
+                          violations.append(msg)
+
           if violations:
-              print("Found unexpected binary artifacts in repository:", file=sys.stderr)
+              print("Found unexpected compiled binary artifacts:", file=sys.stderr)
               for v in violations:
                   print(f"  - {v}", file=sys.stderr)
               sys.exit(1)
-          print("Zero binary artifacts found in git repository.")
+          print("Zero compiled binaries found in git repo or built PyPI wheel.")
           PY
