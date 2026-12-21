@@ -20,6 +20,7 @@ from sdcs_ext.mutate import format_mutation_pr_table, run_mutation_audit
 from sdcs_ext.red_audit import (
     build_cold_audit_packet,
     format_cold_audit_markdown,
+    format_sarif_report,
     run_ci_endpoint_audit,
 )
 
@@ -511,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", choices=["general", "defi"], default="general")
     parser.add_argument("--agent", action="store_true", help="Emit offline Cold-Audit Packet Markdown (compact for agents)")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit structured JSON output")
+    parser.add_argument("--sarif", action="store_true", help="Emit SARIF 2.1.0 JSON for GitHub Code Scanning")
     parser.add_argument("--diff", type=Path, help="Optional path to Scales.lock contract diff file")
     parser.add_argument("--mutate", action="store_true", help="Run Layer B semantic mutation audit against --theorem-cmd")
     parser.add_argument(
@@ -634,6 +636,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.pr_table and mutation_results:
         print(format_mutation_pr_table(mutation_results, layer_a_findings=layer_a_findings))
+    elif args.sarif:
+        print(json.dumps(format_sarif_report(packet, str(args.spec)), indent=2))
     elif args.as_json:
         print(json.dumps(packet, indent=2))
     else:

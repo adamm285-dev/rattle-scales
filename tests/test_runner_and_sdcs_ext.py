@@ -403,6 +403,21 @@ def test_scales_banner_suppressed_on_non_tty_and_agent_json(monkeypatch, capsys)
     assert SCALES_BANNER in out_tty
 
 
+def test_scales_audit_sarif_output(tmp_path: Path, capsys) -> None:
+    import json as _json
+    from sdcs_ext.cli import main as audit_main
+
+    bad = tmp_path / "vacuous.rt"
+    bad.write_text('#![targets("x86_64-linux")]\n#[total]\npub fn f(x: u64) -> u64\n  ensures { ⊤ }\n{ x }\n', encoding="utf-8")
+    rc = audit_main(["--sarif", "--spec", str(bad)])
+    assert rc == 1
+    sarif = _json.loads(capsys.readouterr().out)
+    assert sarif["version"] == "2.1.0"
+    assert sarif["runs"][0]["tool"]["driver"]["name"] == "rattle-scales"
+    assert len(sarif["runs"][0]["results"]) >= 1
+    assert sarif["runs"][0]["results"][0]["ruleId"] == "VACUOUS_SPEC"
+
+
 def test_ci_endpoint_rejects_non_http_schemes() -> None:
     import pytest
 

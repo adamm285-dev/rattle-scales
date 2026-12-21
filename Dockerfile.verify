@@ -1,0 +1,44 @@
+# Zero-trust reproducible verification container for rattle-scales.
+# Builds official anthropics/rattle and antt-core from source at a pinned commit SHA
+# (zero prebuilt binaries) and runs scripts/verify_all_proofs.sh from zero cache.
+#
+# Usage:
+#   docker build -f Dockerfile.verify .
+FROM --platform=linux/amd64 ubuntu:24.04
+
+ARG RATTLE_REV=3237c1496bb7566637d2bacf51c67d8c984d4e56
+ENV DEBIAN_FRONTEND=noninteractive
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gcc \
+    g++ \
+    git \
+    make \
+    pkg-config \
+    python3 \
+    time \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Bazelisk as /usr/local/bin/bazel and Rustup + musl target
+RUN curl -fsSL https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64 \
+      -o /usr/local/bin/bazel \
+    && chmod +x /usr/local/bin/bazel \
+    && curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
+    && rustup target add x86_64-unknown-linux-musl
+
+# Clone and bootstrap official anthropics/rattle at pinned commit SHA
+RUN set -euo pipefail; \
+    git clone https://github.com/anthropics/rattle.git /opt/rattle; \
+    git -C /opt/rattle checkout --detach "${RATTLE_REV}"; \
+    test "$(git -C /opt/rattle rev-parse HEAD)" = "${RATTLE_REV}"; \
+    cd /opt/rattle && ./bootstrap.sh > /opt/rattle/bootstrap.log 2>&1; \
+    cargo build --release -p antt-core --manifest-path /opt/rattle/antt/Cargo.toml
+
+WORKDIR /work
+COPY . /work
+
+RUN chmod +x /work/scripts/verify_all_proofs.sh \
+    && RATTLE_SRC=/opt/rattle /work/scripts/verify_all_proofs.sh

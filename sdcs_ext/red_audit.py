@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import re
 import secrets
 import socket
 import urllib.error
@@ -116,6 +117,64 @@ def build_cold_audit_packet(
         "surviving_mutants": surviving_mutants or [],
         "contract_diff": contract_diff,
         "spec_text": spec_text,
+    }
+
+
+def format_sarif_report(packet: dict[str, Any], spec_path: str) -> dict[str, Any]:
+    """Emit SARIF 2.1.0 JSON for GitHub Code Scanning from Layer A and Layer B findings."""
+    results: list[dict[str, Any]] = []
+    line_re = re.compile(r"\bline\s+(\d+)\b")
+    for finding in packet.get("layer_a_findings", []):
+        rule_id = finding.split(":", 1)[0].split()[0] if finding else "SCALES_LAYER_A"
+        m = line_re.search(finding)
+        region: dict[str, Any] = {"startLine": int(m.group(1))} if m else {"startLine": 1}
+        results.append(
+            {
+                "ruleId": rule_id,
+                "level": "error",
+                "message": {"text": finding},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": spec_path.replace("\\", "/")},
+                            "region": region,
+                        }
+                    }
+                ],
+            }
+        )
+    for mutant in packet.get("surviving_mutants", []):
+        m = line_re.search(mutant)
+        region = {"startLine": int(m.group(1))} if m else {"startLine": 1}
+        results.append(
+            {
+                "ruleId": "SURVIVING_MUTANT",
+                "level": "warning",
+                "message": {"text": mutant},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": spec_path.replace("\\", "/")},
+                            "region": region,
+                        }
+                    }
+                ],
+            }
+        )
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "rattle-scales",
+                        "informationUri": "https://github.com/adamm285-dev/rattle-scales",
+                    }
+                },
+                "results": results,
+            }
+        ],
     }
 
 
