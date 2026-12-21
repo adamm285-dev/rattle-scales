@@ -54,7 +54,12 @@ uvx rattle-scales env-check
 uvx rattle-scales verify-gates
 ```
 
-Zero-Python prebuilt Linux x86-64 verdict binaries (`scales-core-linux-x86_64` with **0 axioms**, `scales-native-linux-x86_64` with **1 declared C axiom** + `scales-native.axioms`, and `SHA256SUMS.txt`) are attached to [GitHub Releases](https://github.com/adamm285-dev/rattle-scales/releases/latest):
+Zero-Python prebuilt Linux x86-64 verdict binaries (`scales-core-linux-x86_64` with **0 axioms**, `scales-native-linux-x86_64` with **1 declared C axiom** + `scales-native.axioms`, and `SHA256SUMS.txt`) are attached to [GitHub Releases](https://github.com/adamm285-dev/rattle-scales/releases/latest) (the PyPI package itself ships pure Python source only, with zero prebuilt binaries):
+
+### Independent Proof Verification & CI
+
+- **1-Command Zero-Cache Reproducer:** Run `./scripts/verify_all_proofs.sh` (pointing `RATTLE_SRC` at an official [anthropics/rattle](https://github.com/anthropics/rattle) checkout, pinned at `3237c1496bb7566637d2bacf51c67d8c984d4e56`) to independently verify all 4 crates (`vault_ledger`, `bridge_codec`, `trace_cli`, `scales_core`) across `rattle contracts`, `rattle theorem`, `rattle typing`, `rattle verdict`, and `antt-core --kernel both` with `0` crate axioms.
+- **GitHub Actions CI:** [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `pytest` and enforces zero binary artifacts in the repository; [.github/workflows/verify-proofs.yml](.github/workflows/verify-proofs.yml) runs `scripts/verify_all_proofs.sh` against official `anthropics/rattle` built from source.
 
 ```bash
 # Download and verify standalone Linux x86-64 binaries from the latest release

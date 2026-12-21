@@ -81,7 +81,11 @@ def _derive_tactic_hints(raw_log: str) -> list[str]:
     if CRLF_ERR_RE.search(raw_log):
         hints.append("AnTT rejects CRLF (U+000D) line endings; convert .antt and .rt files to LF.")
     if "PartPasses" in raw_log and "false" in raw_log:
-        hints.append("rattle typing hit the MIR PartPasses variable limit; split multi-step builders into smaller #[total] helpers.")
+        hints.append(
+            "rattle typing PartPasses returned false: check for missing --contracts <dep>.contracts flags "
+            "(including transitive stdlib contracts) first; only split functions or raise --max-type-depth "
+            "if all dependency contracts are already wired."
+        )
     return hints
 
 
