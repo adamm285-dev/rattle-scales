@@ -346,3 +346,25 @@ Every claim in the eventual launch review article must cite an entry in this fil
   - Verified `/opt/rattle/bin/rattle: OK` (`f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`, exact match with independent source bootstraps in `anthropics/rattle#13`) and `UPSTREAM_COMMIT=3237c1496bb7566637d2bacf51c67d8c984d4e56`
   - `[1/5] vault_ledger` (`77s`), `[2/5] bridge_codec` (`79s`), `[3/5] trace_cli` (`73s`, `TRACE_CLI_PROVED_OK`, 0 crate axioms), `[4/5] scales_core` (`80s`): **ALL 4 CRATES VERIFIED GREEN (0 CRATE AXIOMS)** (`[5/5] antt-core` skipped in `RATTLE_HOME` image because `antt-core` is not bundled in `ghcr.io/nwnuyhs/rattle:full`)
   - Output SHA-256s: `vl.typing` `54de54d033d03db3de11dfa088794a14242c12ac133501490ed1a7f9fe7a8563`, `bc.typing` `d2fb049e256f197c4f14797504fc326aba11ddab870caaeb46b08324e166831b`, `trace_cli` `e5f52b817fe7e2c739b7b2bdb1c8f7554ddd0a2477b60456901185005004a2ba`, `sc.typing` `038c41c6fee0a6d80e61dd3c07c785eb638f38b953aaf583369296381281ed4c`
+
+
+### 15. Upstream 12-Crate `examples/zlib/compress` Zero-Bazel Proof & Live Round-Trip (2026-12-21)
+- **Target:** Official `anthropics/rattle` (`3237c1496bb7566637d2bacf51c67d8c984d4e56`) `examples/zlib/compress` 12-crate DAG (`format`, `lemmas`, `bytes`, `common`, `blocks`, `deflate`, `inflate`, `codec` (`variants/faster`), `checksum` (`third_party/adler2/checksum`), `zip`, `cli`, `compress`), proved and linked directly via `build/rattle` (`SHA-256: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0`) without Bazel in WSL2 (`rattle-ubuntu`).
+- **Per-crate zero-cache timings (`interface + bodies + contracts + theorem + typing` for 11 libs; `contracts + theorem + verdict` for `compress`):**
+  - `format`: `133.0s`
+  - `lemmas`: `76.9s`
+  - `bytes`: `96.3s`
+  - `common`: `106.1s`
+  - `blocks`: `151.9s`
+  - `deflate`: `182.0s`
+  - `inflate`: `129.2s`
+  - `codec`: `124.4s`
+  - `checksum`: `90.4s`
+  - `zip`: `93.4s`
+  - `cli`: `85.9s`
+  - `compress`: `100.6s`
+  - **Total elapsed:** `1370.1s` (`22m 50s`)
+- **Axioms & Artifact Receipt:**
+  - `VERDICT_AXIOMS_BYTES=0` (0 crate axioms; only Rattle's built-in `Prim.Axiom.ac` / `Prim.Axiom.lem`).
+  - `COMPRESS_SHA256=69335b0300596aec7e43f071e498d55008693b315acfd80bf622ea884f1ac43c`
+  - Live execution round-trip (`python3` `zlib.decompress` verification): `ZLIB_ROUNDTRIP_OK raw=4096B compressed=91B header=0x789c`
