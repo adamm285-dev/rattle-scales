@@ -2148,3 +2148,56 @@ def test_failed_build_removes_stale_output_binary(tmp_path: Path) -> None:
     )
     assert rc2 == 1
     assert not stale_bin.exists()
+
+
+def test_uniqueness_audit_mode(tmp_path: Path, capsys) -> None:
+    from sdcs_ext.cli import extract_uniqueness_obligations, main as audit_main
+
+    sample = (
+        "// pub fn commented_out(x: u64) -> u64 ensures r { r == x } { x }\n"
+        "pub fn no_ensures(z: u64) -> u64 { z }\n"
+        "pub fn clamp(x: u64, f: fn(u64) -> u64) -> u64\n"
+        "  requires { x > 0 }\n"
+        "  ensures res { res <= { 100 } }\n"
+        "{\n  if x > 100 { 100 } else { x }\n}\n"
+    )
+    obs = extract_uniqueness_obligations(sample, filename="sample.rt")
+    assert len(obs) == 1
+    assert obs[0]["function"] == "clamp"
+    assert obs[0]["return_var"] == "res"
+    assert obs[0]["requires"] == "x > 0"
+    assert "∀ (x: u64, f: fn(u64) -> u64)." in obs[0]["witness_goal"]
+    assert "(x > 0) × (r1 ≠ r2)" in obs[0]["witness_goal"]
+    assert "(r1 <= { 100 })" in obs[0]["witness_goal"]
+    assert "(r2 <= { 100 })" in obs[0]["witness_goal"]
+
+    spec_file = tmp_path / "clamp.rt"
+    spec_file.write_text(sample, encoding="utf-8", newline="\n")
+    assert audit_main(["--spec", str(spec_file), "--uniqueness", "--json"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert len(out["uniqueness_obligations"]) == 1
+    assert out["uniqueness_obligations"][0]["function"] == "clamp"
+    assert audit_main(["--spec", str(spec_file), "--uniqueness", "--sarif"]) == 2
+    assert audit_main(["--spec", str(spec_file), "--uniqueness", "--mutate"]) == 2
+
+
+def test_action_yml_shell_injection_hygiene() -> None:
+    action_path = Path(__file__).resolve().parents[1] / "action.yml"
+    assert action_path.is_file()
+    text = action_path.read_text(encoding="utf-8")
+    assert "actions/setup-python@v7" in text
+    assert "set -euo pipefail" in text
+    assert "--no-build-isolation" not in text
+    in_run = False
+    run_indent = 0
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if stripped.startswith("run:"):
+            in_run = True
+            run_indent = indent
+            continue
+        if in_run and stripped and indent <= run_indent:
+            in_run = False
+        if in_run:
+            assert "${{" not in line, f"Direct GitHub expression inside run block: {line}"

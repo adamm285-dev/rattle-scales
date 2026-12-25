@@ -507,6 +507,93 @@ def verdict_has_high_or_critical(verdict_text: str | None) -> bool:
     return False
 
 
+def _scan_balanced(text: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Return index of matching close_ch for open_ch at open_idx, or -1."""
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == open_ch:
+            depth += 1
+        elif text[i] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def extract_uniqueness_obligations(spec_text: str, filename: str = "") -> list[dict[str, str]]:
+    """Extract candidate AnTT uniqueness-witness obligations for functions with `ensures` clauses (TM-09)."""
+    cleaned = _strip_rt_comments_keep_strings(spec_text)
+    obligations: list[dict[str, str]] = []
+    fn_head_re = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+    for m in fn_head_re.finditer(cleaned):
+        fn_name = m.group(1)
+        paren_open = m.end() - 1
+        paren_close = _scan_balanced(cleaned, paren_open, "(", ")")
+        if paren_close < 0:
+            continue
+        params = " ".join(cleaned[paren_open + 1 : paren_close].split())
+        pos = paren_close + 1
+        # Optional return type before first clause or function body `{`
+        ret_ty = "()"
+        rest = cleaned[pos:]
+        ws_m = re.match(r"\s*", rest)
+        pos += ws_m.end() if ws_m else 0
+        if cleaned[pos : pos + 2] == "->":
+            pos += 2
+            # Scan return type up to first contract keyword or `{`
+            ret_m = re.match(r"\s*(.*?)(?=\s*(?:\b(?:requires|ensures|panics_only_if|total_if|always|spec)\b|\{))", cleaned[pos:], re.DOTALL)
+            if ret_m:
+                ret_ty = " ".join(ret_m.group(1).split()) or "()"
+                pos += ret_m.end()
+        # Scan contract clauses before the function body `{` (stop at `{` or `;`)
+        requires_body = ""
+        ensures_body = ""
+        ret_var = "result"
+        while pos < len(cleaned):
+            ws_m = re.match(r"\s*", cleaned[pos:])
+            pos += ws_m.end() if ws_m else 0
+            if pos >= len(cleaned) or cleaned[pos] in "{;":
+                break
+            cl_m = re.match(r"\b(requires|ensures|panics_only_if|total_if|always|spec)(?:\s+([A-Za-z_][A-Za-z0-9_]*))?\s*\{", cleaned[pos:])
+            if not cl_m:
+                break
+            kind = cl_m.group(1)
+            binder = cl_m.group(2)
+            brace_open = pos + cl_m.end() - 1
+            brace_close = _scan_balanced(cleaned, brace_open, "{", "}")
+            if brace_close < 0:
+                break
+            body = " ".join(cleaned[brace_open + 1 : brace_close].split())
+            if kind == "requires":
+                requires_body = body
+            elif kind == "ensures":
+                ensures_body = body
+                if binder:
+                    ret_var = binder
+            pos = brace_close + 1
+        if not ensures_body:
+            continue
+        line_no = spec_text.count("\n", 0, m.start()) + 1
+        e1 = re.sub(rf"\b{re.escape(ret_var)}\b", "r1", ensures_body)
+        e2 = re.sub(rf"\b{re.escape(ret_var)}\b", "r2", ensures_body)
+        pre = f"({requires_body}) × " if requires_body else ""
+        param_prefix = f"∀ ({params}). " if params else ""
+        goal = f"{param_prefix}∃ r1 r2 : {ret_ty}. {pre}(r1 ≠ r2) × ({e1}) × ({e2})"
+        obligations.append(
+            {
+                "function": fn_name,
+                "file": filename,
+                "line": str(line_no),
+                "params": params,
+                "return_type": ret_ty,
+                "return_var": ret_var,
+                "requires": requires_body,
+                "witness_goal": goal,
+            }
+        )
+    return obligations
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="scales audit")
     parser.add_argument("--profile", choices=["general", "defi"], default="general")
@@ -536,10 +623,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", type=Path, default=None, help="Workspace root for Gate-D lemma auto-hints")
     parser.add_argument("--ci-endpoint", default="", help="Optional headless CI OpenAI-compatible URL")
     parser.add_argument("--model", default="gemma4-26b:latest")
+    parser.add_argument("--uniqueness", action="store_true", help="Emit TM-09 AnTT uniqueness-witness obligations for functions with ensures clauses")
     parser.add_argument("--spec", type=Path, help="Path to .rt, .rs, or .antt file to audit")
     args = parser.parse_args(argv)
-    if args.sarif and (args.ci_endpoint or args.pr_table or args.as_json or args.agent):
-        print("scales audit: --sarif cannot be combined with --ci-endpoint, --pr-table, --json, or --agent", file=sys.stderr)
+    if args.sarif and (args.ci_endpoint or args.pr_table or args.as_json or args.agent or args.uniqueness):
+        print("scales audit: --sarif cannot be combined with --ci-endpoint, --pr-table, --json, --agent, or --uniqueness", file=sys.stderr)
+        return 2
+    if args.uniqueness and (args.ci_endpoint or args.pr_table or args.agent or args.mutate or args.deep_mutate):
+        print("scales audit: --uniqueness cannot be combined with --ci-endpoint, --pr-table, --agent, --mutate, or --deep-mutate", file=sys.stderr)
         return 2
 
     if args.distill_log:
@@ -573,6 +664,19 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+
+    if args.uniqueness:
+        obligations = extract_uniqueness_obligations(spec_text, filename=str(args.spec))
+        if args.as_json:
+            print(json.dumps({"spec": str(args.spec), "uniqueness_obligations": obligations}, indent=2))
+        elif not obligations:
+            print(f"scales audit --uniqueness: no functions with ensures clauses found in {args.spec}")
+        else:
+            print(f"-- TM-09 AnTT Uniqueness-Witness Obligations for {args.spec}")
+            print("-- If AnTT proves an existential below, the contract allows two distinct outputs for the same input.")
+            for ob in obligations:
+                print(f"-- {ob['function']} (line {ob['line']}): {ob['witness_goal']}")
+        return 0
 
     layer_a_findings = scan_layer_a(spec_text, filename=str(args.spec))
 

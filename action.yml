@@ -1,0 +1,85 @@
+name: "Scales Rattle Audit"
+description: "Run rattle-scales adversarial spec audit on a Rattle .rt or .antt file (compatible with cargo-rattle and Scales.toml repos)."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  spec:
+    description: "Path to the .rt, .rs, or .antt file to audit."
+    required: true
+  profile:
+    description: "Audit profile (general or defi)."
+    required: false
+    default: "general"
+  sarif-output:
+    description: "Optional relative path to write SARIF 2.1.0 audit findings."
+    required: false
+    default: ""
+  python-version:
+    description: "Python version to use for running scales."
+    required: false
+    default: "3.12"
+  fail-on-findings:
+    description: "Whether to fail the workflow step when audit findings are reported (true/false)."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install rattle-scales from action repository
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        python -m pip install --no-deps "${ACTION_PATH}"
+
+    - name: Run scales audit
+      shell: bash
+      env:
+        SCALES_SPEC: ${{ inputs.spec }}
+        SCALES_PROFILE: ${{ inputs.profile }}
+        SCALES_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        SCALES_FAIL_ON_FINDINGS: ${{ inputs.fail-on-findings }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "${SCALES_SPEC}" ]; then
+          echo "ERROR: spec file does not exist: ${SCALES_SPEC}" >&2
+          exit 2
+        fi
+        case "${SCALES_PROFILE}" in
+          general|defi) ;;
+          *)
+            echo "ERROR: invalid profile '${SCALES_PROFILE}' (expected 'general' or 'defi')" >&2
+            exit 2
+            ;;
+        esac
+        if [ -n "${SCALES_SARIF_OUTPUT}" ]; then
+          case "${SCALES_SARIF_OUTPUT}" in
+            /*|*..*)
+              echo "ERROR: sarif-output must be a relative path without '..': ${SCALES_SARIF_OUTPUT}" >&2
+              exit 2
+              ;;
+          esac
+        fi
+        args=(audit --spec "${SCALES_SPEC}" --profile "${SCALES_PROFILE}")
+        set +e
+        if [ -n "${SCALES_SARIF_OUTPUT}" ]; then
+          scales "${args[@]}" --sarif > "${SCALES_SARIF_OUTPUT}"
+          rc=$?
+        else
+          scales "${args[@]}"
+          rc=$?
+        fi
+        set -e
+        if [ "${SCALES_FAIL_ON_FINDINGS}" = "false" ] && [ "${rc}" -eq 1 ]; then
+          exit 0
+        fi
+        exit "${rc}"
